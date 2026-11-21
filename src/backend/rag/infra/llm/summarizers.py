@@ -7,6 +7,10 @@
   strict JSON-schema response format over an injected transport; never
   retries (the job owns retries), never follows redirects. Only the title,
   source name, publication time and the content of the one revision are sent.
+  ``usage`` is parsed with the chat adapter's rules (strict non-negative
+  integers, else ``missing``/``invalid`` without numbers) and never fails the
+  call; the provider's ``model`` string is returned for the application to
+  match against the configured model and ``reported_aliases``.
 * ``UnconfiguredSummarizer``: no provider configured; every call fails with
   ``provider_rejected`` so jobs end FAILED instead of using a fake.
 """
@@ -14,7 +18,7 @@
 import json
 import re
 from dataclasses import dataclass
-from typing import Annotated, Final, Literal
+from typing import Annotated, Final, Literal, cast
 
 from pydantic import BaseModel, Field, ValidationError
 
@@ -30,10 +34,12 @@ from backend.rag.domain.summary import (
     SummaryProviderError,
     draft_json_schema,
 )
+from backend.rag.domain.synthesis import ProviderUsage, UsageStatus
 from backend.rag.infra.llm.openai_synthesis import (
     SynthesisTransport,
     TransportConnectionError,
     TransportTimeoutError,
+    parse_provider_usage,
 )
 
 FIXTURE_IDENTITY: Final = SummaryModelIdentity(
@@ -67,6 +73,7 @@ class FixtureSummarizer:
     """Deterministic extractive draft; not a model."""
 
     identity: SummaryModelIdentity = FIXTURE_IDENTITY
+    reported_aliases: frozenset[str] = frozenset()
 
     def summarize(self, request: SummaryModelRequest) -> SummaryModelResponse:
         """Quote up to three leading sentences verbatim."""
@@ -84,7 +91,13 @@ class FixtureSummarizer:
                 {"text": q[:400], "evidence": [{"quote": q}]} for q in quotes
             ],
         }
-        return SummaryModelResponse(json.dumps(draft, ensure_ascii=False), None, None)
+        # Not a provider call: no usage and no reported model to record.
+        return SummaryModelResponse(
+            json.dumps(draft, ensure_ascii=False),
+            None,
+            None,
+            UsageStatus.NOT_CALLED,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,6 +105,7 @@ class UnconfiguredSummarizer:
     """Fails closed: no summary provider is configured."""
 
     identity: SummaryModelIdentity = UNCONFIGURED_IDENTITY
+    reported_aliases: frozenset[str] = frozenset()
 
     def summarize(self, request: SummaryModelRequest) -> SummaryModelResponse:
         """Always ``provider_rejected``; never a fake summary."""
@@ -139,36 +153,36 @@ class _Choice(BaseModel):
     finish_reason: Literal["stop"]
 
 
-class _Usage(BaseModel):
-    prompt_tokens: int | None = None
-    completion_tokens: int | None = None
-
-
 class _ChatResponse(BaseModel):
-    """Runtime-validated response shape (unknown provider fields ignored)."""
+    """Runtime-validated response shape (unknown provider fields ignored).
+
+    ``usage`` is deliberately not part of the shape: a bad usage block must
+    not discard a valid summary (see ``parse_provider_usage``).
+    """
 
     choices: Annotated[tuple[_Choice], Field(min_length=1, max_length=1)]
-    usage: _Usage | None = None
-    model: str | None = None
+    model: Annotated[str, Field(min_length=1, max_length=200)] | None = None
 
 
-def _content(body: object) -> tuple[str, dict[str, int] | None, str | None]:
-    """Validate the whole nested shape; any deviation is malformed output."""
+@dataclass(frozen=True, slots=True)
+class _Parsed:
+    content: str
+    usage: ProviderUsage | None
+    usage_status: UsageStatus
+    reported_model: str | None
+
+
+def _content(body: object) -> _Parsed:
+    """Validate the nested shape (deviation = malformed); usage separately."""
     raw = body.decode("utf-8") if isinstance(body, bytes) else body
     if not isinstance(raw, str):
         raise TypeError
     parsed = _ChatResponse.model_validate_json(raw)
-    usage = None
-    if parsed.usage is not None:
-        usage = {
-            key: value
-            for key, value in (
-                ("input_tokens", parsed.usage.prompt_tokens),
-                ("output_tokens", parsed.usage.completion_tokens),
-            )
-            if value is not None
-        }
-    return parsed.choices[0].message.content, usage, parsed.model
+    document = cast("object", json.loads(raw))
+    if not isinstance(document, dict):
+        raise TypeError
+    usage, status = parse_provider_usage(cast("dict[str, object]", document))
+    return _Parsed(parsed.choices[0].message.content, usage, status, parsed.model)
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,6 +194,8 @@ class OpenAICompatibleSummarizer:
     model: str
     model_version: str
     api_key: str | None = None
+    # Provider ``model`` names accepted besides ``model`` (explicit, exact).
+    reported_aliases: frozenset[str] = frozenset()
 
     @property
     def identity(self) -> SummaryModelIdentity:
@@ -215,7 +231,9 @@ class OpenAICompatibleSummarizer:
             )
             raise SummaryProviderError(code)
         try:
-            content, usage, reported = _content(response.body)
+            parsed = _content(response.body)
         except (TypeError, ValueError, ValidationError, UnicodeDecodeError):
             raise SummaryProviderError(SummaryFailureCode.MALFORMED_OUTPUT) from None
-        return SummaryModelResponse(content, usage, reported)
+        return SummaryModelResponse(
+            parsed.content, parsed.usage, parsed.reported_model, parsed.usage_status
+        )

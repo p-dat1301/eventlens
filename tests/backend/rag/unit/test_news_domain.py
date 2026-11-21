@@ -338,6 +338,16 @@ def test_follow_up_uses_previous_question_never_answers() -> None:
     assert retrieval_query("Câu đầu tiên?", ()) == "Câu đầu tiên?"
 
 
+def test_short_topic_change_is_not_a_follow_up() -> None:
+    """R5 regression (docs/review-repo-20261104.md); full policy in
+    ``test_follow_up_policy.py``."""
+    storm = ("Tình hình bão ở miền Trung?",)
+    assert retrieval_query("Giá vàng hôm nay?", storm) == "Giá vàng hôm nay?"
+    assert retrieval_query("Bỏ câu trước, giá xăng thế nào?", storm) == (
+        "giá xăng thế nào?"
+    )
+
+
 @pytest.mark.parametrize("question", ["", "   ", "x" * 2001])
 def test_questions_are_bounded(question: str) -> None:
     with pytest.raises(QuestionInvalidError):

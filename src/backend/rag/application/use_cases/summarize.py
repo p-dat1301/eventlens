@@ -29,6 +29,8 @@ from backend.rag.domain.summary import (
     SummaryResult,
     SummarySource,
     SummaryStatusName,
+    checked_usage,
+    match_reported_model,
     parse_draft,
     validate_draft,
 )
@@ -102,21 +104,33 @@ class SummarySteps:
         except SummaryProviderError as error:
             return SummaryStepFailure(error.code)
 
-    @staticmethod
     def validate(
-        source: SummarySource, response: SummaryModelResponse
+        self, source: SummarySource, response: SummaryModelResponse
     ) -> SummaryResult | SummaryStepFailure:
-        """Strict draft parse and exact span binding."""
+        """Reported model, strict draft parse, exact span binding, usage check.
+
+        A model outside the configured name/aliases fails with
+        ``model_mismatch``; bad usage only drops the numbers (never the summary).
+        """
         try:
+            match = match_reported_model(
+                self.model.identity.model_id,
+                self.model.reported_aliases,
+                response.reported_model,
+            )
             draft = parse_draft(response.content)
             points = validate_draft(draft, source.content)
         except SummaryProviderError as error:
             return SummaryStepFailure(error.code)
+        usage, usage_status = checked_usage(response.usage, response.usage_status)
         return SummaryResult(
             text=draft.summary,
             key_points=points,
             input_chars=len(source.content),
-            usage=response.usage,
+            usage=usage,
+            usage_status=usage_status,
+            reported_model=response.reported_model,
+            model_match=match,
         )
 
     def verify_current(self, job: ClaimedWorkJob) -> SummaryOutcome | None:

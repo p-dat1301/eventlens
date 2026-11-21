@@ -1,7 +1,7 @@
 """Worker-side execution of durable conversation runs.
 
-One claimed ``query_run`` job = one invocation of the compiled briefing graph
-(the LangGraph query workflow) with a server-resolved article restriction:
+A news question runs the compiled briefing graph with a server-resolved
+article restriction. Some messages complete directly without retrieval:
 
 ``start run -> resolve scope (catalog semantics, current revisions) ->
 standalone retrieval query from previous *questions* -> briefing graph
@@ -29,22 +29,33 @@ from backend.rag.application.ports.catalog import ArticleCatalogStore
 from backend.rag.application.ports.conversations import ConversationStore
 from backend.rag.application.ports.work_queue import WorkQueue
 from backend.rag.application.use_cases.briefing import BriefingOutcome, BriefingUseCase
+from backend.rag.application.use_cases.news_feed import (
+    build_news_feed,
+    news_day,
+    news_day_start,
+)
 from backend.rag.domain.access import CallerScope
 from backend.rag.domain.article_scope import ArticleRestriction
 from backend.rag.domain.catalog import CatalogRequestError, CatalogStorageError
 from backend.rag.domain.conversation import (
     HISTORY_POLICY_ID,
     MAX_FILTERED_SCOPE,
+    PRIVACY_REPLY_VERSION,
+    SOCIAL_REPLY_VERSION,
+    QuestionContext,
     RunCompletion,
     RunOutcome,
     RunWork,
     ScopeInvalidError,
     ScopeType,
     StoredCitation,
-    retrieval_query,
+    contextualize,
+    privacy_reply,
     scope_from_canonical,
+    social_reply,
 )
 from backend.rag.domain.query import BriefingQuery
+from backend.rag.domain.query_intent import asks_about_today, news_feed_window
 from backend.rag.domain.retrieval import (
     RetrievalAccessDeniedError,
     RetrievalCancelledError,
@@ -136,7 +147,7 @@ class RunResult:
     code: str | None = None
 
 
-def _answer(outcome: BriefingOutcome) -> dict[str, object]:
+def _answer(outcome: BriefingOutcome, context: QuestionContext) -> dict[str, object]:
     result = outcome.result
     answer = result.answer
     provenance = result.provenance
@@ -173,6 +184,7 @@ def _answer(outcome: BriefingOutcome) -> dict[str, object]:
             "prompt_version": provenance.prompt_version,
             "draft_schema_version": provenance.draft_schema_version,
             "history_policy_id": HISTORY_POLICY_ID,
+            "history_decision": context.decision,
         },
     }
 
@@ -197,6 +209,38 @@ def _citations(outcome: BriefingOutcome) -> tuple[StoredCitation, ...]:
             source_published_at=source.source_published_at,
         )
         for ordinal, source in enumerate(outcome.cited_sources)
+    )
+
+
+def _direct_completion(question: str, now: datetime) -> RunCompletion | None:
+    reply = privacy_reply(question)
+    version = PRIVACY_REPLY_VERSION
+    if reply is None:
+        reply = social_reply(question)
+        version = SOCIAL_REPLY_VERSION
+    if reply is None:
+        return None
+    return RunCompletion(
+        outcome=RunOutcome.ANSWERED,
+        abstention_reason=None,
+        answer={
+            "answer": reply,
+            "claims": [],
+            "uncertainties": [],
+            "retrieved_at": now.isoformat(),
+            "model_version": version,
+            "mode": "conversation",
+            "retrieval_mode": "none",
+            "audit": {"history_policy_id": HISTORY_POLICY_ID},
+        },
+        assistant_text=reply,
+        citations=(),
+        effective_scope=None,
+        as_of=now,
+        source_versions={},
+        usage={"model_calls": 0, "embedding_calls": 0},
+        retrieval_query="",
+        history_message_ids=(),
     )
 
 
@@ -307,19 +351,42 @@ class QueryRunExecutor:
         if work is None:  # cancelled, deleted or already terminal
             _ = self.store.finish_cancelled(job.fence, run_id)
             return RunResult(run_id, "cancelled")
-        if self.briefing is None:
+        direct = _direct_completion(work.question, self.clock())
+        if direct is not None:
+            status = self.store.complete(job.fence, run_id, direct)
+            return RunResult(run_id, status)
+        context = contextualize(work.question, work.previous_questions)
+        window = (
+            news_feed_window(context.question)
+            if work.scope.get("type") == ScopeType.ALL.value and not context.history
+            else None
+        )
+        if self.briefing is None and window is None:
             return self._fail(job, "model_unavailable", self.unavailable_reason)
         try:
             resolved = self.resolve(work)
+            if window is not None:
+                done = build_news_feed(
+                    self.catalog, window, resolved.as_of, resolved.effective
+                )
+                return RunResult(run_id, self.store.complete(job.fence, run_id, done))
         except RunScopeError as error:
             return self._fail(job, error.code, error.reason)
-        text = retrieval_query(work.question, work.previous_questions)
+        except CatalogStorageError:
+            return self._fail(job, "retrieval_unavailable", None)
+        assert self.briefing is not None  # noqa: S101 - news feed returned above
         try:
             query = BriefingQuery.model_validate(
                 {
                     "schema_version": "briefing_query.v1",
-                    "query": text,
+                    "query": context.retrieval_query,
                     "publication_time_basis": "source_published_at",
+                    "published_after": news_day_start(resolved.as_of)
+                    if asks_about_today(context.question)
+                    else None,
+                    "published_before": resolved.as_of
+                    if asks_about_today(context.question)
+                    else None,
                     "result_limit": RESULT_LIMIT,
                     "context_budget": CONTEXT_BUDGET,
                 }
@@ -327,7 +394,7 @@ class QueryRunExecutor:
         except ValidationError:
             return self._fail(job, "invalid_question", None)
         try:
-            outcome = self._run_graph(self.briefing, run_id, query, resolved)
+            outcome = self._run_graph(self.briefing, run_id, query, resolved, context)
         except (RetrievalCancelledError, SynthesisCancelledError):
             _ = self.store.finish_cancelled(job.fence, run_id)
             return RunResult(run_id, "cancelled")
@@ -335,7 +402,7 @@ class QueryRunExecutor:
             code, reason = failure_code(error)
             return self._fail(job, code, reason)
         status = self.store.complete(
-            job.fence, run_id, self._completion(work, text, resolved, outcome)
+            job.fence, run_id, self._completion(work, context, resolved, outcome)
         )
         return RunResult(run_id, status)
 
@@ -345,6 +412,7 @@ class QueryRunExecutor:
         run_id: UUID,
         query: BriefingQuery,
         resolved: ResolvedScope,
+        context: QuestionContext,
     ) -> BriefingOutcome:
         control = briefing.new_control()
         done = threading.Event()
@@ -364,7 +432,13 @@ class QueryRunExecutor:
         watcher.start()
         try:
             return briefing.execute(
-                query, caller=self.caller, control=control, scope=resolved.restriction
+                query,
+                caller=self.caller,
+                control=control,
+                scope=resolved.restriction,
+                answer_question=None
+                if context.synthesis_question == context.retrieval_query
+                else context.synthesis_question,
             )
         finally:
             done.set()
@@ -373,20 +447,26 @@ class QueryRunExecutor:
     def _completion(
         self,
         work: RunWork,
-        text: str,
+        context: QuestionContext,
         resolved: ResolvedScope,
         outcome: BriefingOutcome,
     ) -> RunCompletion:
         result = outcome.result
         answered = result.outcome.value == "answered"
         usage = result.usage
+        answer = _answer(outcome, context)
+        if not answered and asks_about_today(context.question):
+            answer["answer"] = (
+                "Kho tin EventLens chưa có bài đăng phù hợp để xác nhận thông tin "
+                f"này hôm nay ({news_day(resolved.as_of)})."
+            )
         return RunCompletion(
             outcome=RunOutcome.ANSWERED if answered else RunOutcome.ABSTAINED,
             abstention_reason=None
             if answered
             else (result.abstention_reason or result.outcome.value),
-            answer=_answer(outcome),
-            assistant_text=result.answer.answer,
+            answer=answer,
+            assistant_text=str(answer["answer"]),
             citations=_citations(outcome),
             effective_scope=resolved.effective,
             as_of=resolved.as_of,
@@ -398,11 +478,17 @@ class QueryRunExecutor:
                 "input_tokens_charged": usage.input_tokens_charged,
                 "output_tokens_charged": usage.output_tokens_charged,
                 "usage_status": usage.usage_status.value,
+                # Provider-reported tokens (None unless reported) and the
+                # ledger charge in the policy's unit (fixture or nano_usd).
+                "provider_input_tokens": usage.provider_input_tokens,
+                "provider_output_tokens": usage.provider_output_tokens,
+                "cost_charged": usage.cost_charged,
+                "cost_unit": usage.cost_unit,
             },
-            retrieval_query=text,
-            history_message_ids=work.previous_message_ids
-            if text != work.question
-            else (),
+            retrieval_query=context.retrieval_query,
+            history_message_ids=tuple(
+                work.previous_message_ids[index] for index in context.history_indexes
+            ),
         )
 
     def _fail(self, job: ClaimedWorkJob, code: str, reason: str | None) -> RunResult:

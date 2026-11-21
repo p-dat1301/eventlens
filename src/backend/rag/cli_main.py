@@ -19,8 +19,6 @@ from pydantic import TypeAdapter
 
 from backend.rag.application.use_cases.index import EnsureGeneration
 from backend.rag.domain.article_document import ArticleDocument
-from backend.rag.domain.embedding import EmbeddingIdentity
-from backend.rag.infra.embeddings.fake_embeddings import FakeEmbeddings
 from backend.rag.infra.postgres.alembic_runner import (
     LegacyAdoptionRequiredError,
     PreflightFailedError,
@@ -188,7 +186,23 @@ def load_fixtures(
 
 @app.command()
 def rebuild(database_url: DatabaseUrl) -> None:
-    """Stage every current article with fake embeddings, then flip atomically."""
+    """Stage every current article, then flip atomically.
+
+    ``EVENTLENS_RAG_EMBEDDING_PROVIDER`` picks the embedder (``fixture`` fake
+    vectors by default, ``live`` = approved OpenAI activation). Revisions that
+    already have a complete generation of the same identity are reused (zero
+    provider calls); a new model/chunker identity re-embeds everything.
+    """
+    from backend.rag.composition import (  # noqa: PLC0415
+        NewsConfigurationError,
+        generation_embeddings,
+    )
+
+    try:
+        embeddings, identity, live = generation_embeddings(os.environ)
+    except NewsConfigurationError as error:
+        typer.echo(f"rag_rebuild_not_configured: {error}", err=True)
+        raise typer.Exit(2) from None
     engine = create_rag_engine(database_url)
     try:
         _ = apply_migrations(database_url)
@@ -202,7 +216,7 @@ def rebuild(database_url: DatabaseUrl) -> None:
                 )
             )
         staging = PostgresStaging(engine)
-        ensure = EnsureGeneration(staging, FakeEmbeddings(), EmbeddingIdentity())
+        ensure = EnsureGeneration(staging, embeddings, identity)
         staged = [
             ensure.execute(ArticleDocument.model_validate_json(document))
             for document in documents
@@ -217,8 +231,26 @@ def rebuild(database_url: DatabaseUrl) -> None:
     finally:
         engine.dispose()
     reused = sum(item.reused for item in staged)
-    summary = f"{published} current articles ({reused} reused generations)"
-    typer.echo(f"rag fake rebuild published {summary}")
+    report: dict[str, object] = {
+        "event": "rag_rebuild",
+        "embedding_model": identity.model,
+        "embedding_version": identity.version,
+        "corpus_generation": identity.corpus_generation,
+        "published": published,
+        "staged": len(staged),
+        "reused": reused,
+    }
+    if live is not None:
+        meter = live.meter
+        report |= {
+            "embedding_requests": meter.requests,
+            "embedding_inputs": meter.inputs,
+            "embedding_reported_tokens": meter.reported_tokens,
+            "embedding_unreported_requests": meter.unreported_requests,
+            "embedding_cost_nano_usd": meter.reported_tokens
+            * live.pricing.embedding_per_token,
+        }
+    typer.echo(json.dumps(report, sort_keys=True))
 
 
 @app.command("retrieval-smoke")
@@ -610,6 +642,44 @@ def _validated(articles: Path, manifest: Path) -> "HandoffReport":
     return validate_handoff(articles.read_bytes(), manifest.read_bytes())
 
 
+@app.command("live-check")
+def live_check(
+    *,
+    embed: Annotated[bool, typer.Option("--embed/--no-embed")] = True,
+) -> None:
+    """Evaluate live activation; optionally one tiny embedding request.
+
+    Prints mode, policy, models, endpoint host and (with ``--embed``) the
+    vector dimension and reported tokens for a fixed non-article probe text.
+    Never prints the key. Exit 2 with the refusal code when not approved.
+    """
+    from backend.rag.composition import live_provider_or_reason  # noqa: PLC0415
+
+    live, reason = live_provider_or_reason(os.environ)
+    if live is None:
+        typer.echo(
+            json.dumps({"event": "live_check", "approved": False, "reason": reason})
+        )
+        raise typer.Exit(2)
+    decision = live.decision
+    report: dict[str, object] = {
+        "event": "live_check",
+        "approved": True,
+        "policy_id": decision.policy_id,
+        "chat_model": decision.chat_model.model_version,
+        "embedding_model": decision.embedding_model.model_version,
+        "endpoint_host": None if decision.endpoint is None else decision.endpoint.host,
+        "pricing_as_of": live.pricing.as_of,
+    }
+    if embed:
+        vector = live.embedder().embed("EventLens live check")
+        report |= {
+            "dimension": len(vector.values),
+            "reported_tokens": live.meter.reported_tokens,
+        }
+    typer.echo(json.dumps(report, sort_keys=True))
+
+
 @app.command("handoff-validate")
 def handoff_validate(
     articles: Annotated[Path, typer.Option(dir_okay=False, exists=True)],
@@ -656,6 +726,8 @@ def _import(database_url: str, report: "HandoffReport") -> dict[str, object]:
         "revisions_inserted": receipt.revisions_inserted,
         "provenance_inserted": receipt.provenance_inserted,
         "current": receipt.current,
+        "images_declared": receipt.images_declared,
+        "images_inserted": receipt.images_inserted,
         "tables_before": before,
         "tables_after": _table_counts(database_url),
     }
@@ -674,13 +746,18 @@ def handoff_import(
         ProvenanceConflictError,
     )
     from backend.rag.application.use_cases.import_handoff import (  # noqa: PLC0415
+        HandoffExclusionError,
         HandoffRejectedError,
     )
 
     report = _validated(articles, manifest)
     try:
         receipt = _import(database_url, report)
-    except (HandoffRejectedError, ProvenanceConflictError) as error:
+    except (
+        HandoffExclusionError,
+        HandoffRejectedError,
+        ProvenanceConflictError,
+    ) as error:
         typer.echo(f"handoff_rejected: {error}", err=True)
         raise typer.Exit(HANDOFF_INVALID_EXIT) from None
     typer.echo(json.dumps(receipt, sort_keys=True))

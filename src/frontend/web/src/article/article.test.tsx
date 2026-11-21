@@ -3,6 +3,7 @@ import { afterEach, describe, expect, test } from "bun:test"
 import {
   ARTICLE_A,
   apiError,
+  card,
   detail,
   json,
   SPAN_TEXT,
@@ -70,6 +71,27 @@ describe("article page", () => {
     expect(
       [...document.querySelectorAll("button")].some((b) => b.textContent === "Xem đoạn trong bài"),
     ).toBe(false)
+  })
+
+  test("the lead image is shown with a credit line, and absent without a URL", async () => {
+    mountApp(path, {
+      [`GET /api/v1/articles/${ARTICLE_A}`]: () =>
+        json(detail({ article: card(ARTICLE_A, { lead_image_url: "https://cdn.example/a.jpg" }) })),
+      [`GET /api/v1/articles/${ARTICLE_A}/summary`]: () => json(summary("unavailable")),
+    })
+    await settle()
+    const image = document.querySelector<HTMLImageElement>(".lead-image-hero img")
+    expect(image?.getAttribute("src")).toBe("https://cdn.example/a.jpg")
+    expect(image?.getAttribute("loading")).toBe("lazy")
+    expect(text()).toContain("Ảnh: Báo Mẫu")
+    unmountApp()
+
+    mountApp(path, {
+      [`GET /api/v1/articles/${ARTICLE_A}`]: () => json(detail()),
+      [`GET /api/v1/articles/${ARTICLE_A}/summary`]: () => json(summary("unavailable")),
+    })
+    await settle()
+    expect(document.querySelector(".lead-image")).toBeNull()
   })
 
   test("withheld content links to the original instead of showing text", async () => {

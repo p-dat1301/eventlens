@@ -33,7 +33,7 @@ def tokens(n: int) -> SerializedModelInput:
     """Serialized input whose counted text is exactly ``n`` fixture tokens."""
     return SerializedModelInput(
         serialization="synthesis-input-json.v1",
-        prompt_version="synthesis-prompt.v1",
+        prompt_version="synthesis-prompt.v2",
         messages=(),
         response_format_json="{}",
         tool_definitions=(),
@@ -186,7 +186,7 @@ def test_concurrent_reservations_never_exceed_the_cap() -> None:
 
 def _model_input(**fields: object) -> ModelInput:
     base: dict[str, object] = {
-        "prompt_version": "synthesis-prompt.v1",
+        "prompt_version": "synthesis-prompt.v2",
         "instructions": SYNTHESIS_INSTRUCTIONS,
         "question": "harbor",
         "sources": (),

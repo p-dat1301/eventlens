@@ -2,7 +2,10 @@
 
 from dataclasses import dataclass
 
-from backend.rag.application.ports.embeddings import EmbeddingPort
+from backend.rag.application.ports.embeddings import (
+    EmbeddingPort,
+    ManyTextsEmbeddingPort,
+)
 from backend.rag.application.ports.staging import GenerationStaging
 from backend.rag.domain.article_document import ArticleDocument
 from backend.rag.domain.chunking import chunk_document
@@ -37,6 +40,10 @@ class EnsureGeneration:
         if existing is not None:
             return StagedGeneration(existing, reused=True)
         chunks = chunk_document(article)
-        vectors = tuple(self.embeddings.embed(chunk.content) for chunk in chunks)
+        texts = tuple(chunk.content for chunk in chunks)
+        if isinstance(self.embeddings, ManyTextsEmbeddingPort):
+            vectors = self.embeddings.embed_many(texts)
+        else:
+            vectors = tuple(self.embeddings.embed(text) for text in texts)
         request = StageRequest(article, self.identity, chunks, vectors)
         return StagedGeneration(self.staging.stage(request), reused=False)

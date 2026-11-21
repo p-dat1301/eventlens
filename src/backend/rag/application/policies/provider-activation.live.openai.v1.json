@@ -1,0 +1,86 @@
+{
+  "schema_version": "provider_activation_policy.v1",
+  "policy_id": "provider-activation.live.openai.v1",
+  "issuer": "eventlens-live-operator",
+  "mode": "live",
+  "label": "live",
+  "rationale": "Live activation for OpenAI (approved 2026-11-15 by the operator for internal EventLens news corpora). Exactly one endpoint, https://api.openai.com/v1. Chat: gpt-4o; the provider-reported snapshot must equal model_version, so an alias move fails closed until re-approved. Embeddings: text-embedding-3-small at 1536 dimensions, used for both indexing and query embeddings with one identity. Token counting uses the UTF-8 byte count, a strict upper bound for byte-level BPE tokenizers (every token covers at least one byte), so no tokenizer library or download is needed; the provider-reported usage settles the ledger. Budget, deadlines, concurrency and prices come from synthesis-policy.live.v1. This file approves nothing by itself: the composition root pins its sha256.",
+  "endpoints": [
+    {
+      "scheme": "https",
+      "host": "api.openai.com",
+      "port": 443,
+      "base_path": "/v1"
+    }
+  ],
+  "chat_model": {
+    "role": "chat",
+    "model_id": "gpt-4o",
+    "model_version": "gpt-4o-2024-08-06",
+    "tokenizer_id": "utf8-bytes-upper-bound",
+    "tokenizer_version": "v1",
+    "tokenizer_basis": "conservative_estimate",
+    "safety_margin_ratio": 0.0,
+    "embedding_dimension": null
+  },
+  "embedding_model": {
+    "role": "embedding",
+    "model_id": "text-embedding-3-small",
+    "model_version": "text-embedding-3-small",
+    "tokenizer_id": "utf8-bytes-upper-bound",
+    "tokenizer_version": "v1",
+    "tokenizer_basis": "conservative_estimate",
+    "safety_margin_ratio": 0.0,
+    "embedding_dimension": 1536
+  },
+  "corpus": {
+    "corpus_ids": [
+      "eventlens-news"
+    ],
+    "data_classification": "internal",
+    "allowed_source_fields": [
+      "article_id",
+      "title",
+      "normalized_content_spans",
+      "source_name_domain",
+      "source_published_at"
+    ],
+    "prohibited": [
+      "canonical_url",
+      "raw_storage_uri",
+      "raw_content",
+      "content_hash",
+      "span_fingerprint",
+      "processing_metadata",
+      "enrichment_metadata",
+      "credentials",
+      "caller_scope"
+    ]
+  },
+  "transport": {
+    "chat_path": "/chat/completions",
+    "embeddings_path": "/embeddings",
+    "method": "POST",
+    "roles": [
+      "system",
+      "user"
+    ],
+    "response_format": "json_schema_strict",
+    "output_token_field": "max_tokens",
+    "temperature": 0,
+    "usage_mapping": "prompt_tokens->input,completion_tokens->output",
+    "success_finish_reason": "stop",
+    "follow_redirects": false,
+    "tls_verify": true,
+    "trust_env_proxy": false,
+    "client_retries": 0
+  },
+  "budget": {
+    "synthesis_policy_id": "synthesis-policy.live.v1",
+    "source": "synthesis_policy"
+  },
+  "cost": {
+    "basis": "approved_live",
+    "pricing_source": "synthesis_policy.pricing"
+  }
+}

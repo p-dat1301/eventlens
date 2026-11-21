@@ -182,7 +182,7 @@ def test_transport_retry_follows_schedule_then_exhausts_with_one_call_each() -> 
             FailureCode.MALFORMED_OUTPUT,
         ),
         (
-            grounded_draft(CONTENT).model_copy(update={"topics": ("sports",)}),
+            grounded_draft(CONTENT).model_copy(update={"topics": ("astrology",)}),
             FailureCode.UNSUPPORTED_TAXONOMY,
         ),
         (

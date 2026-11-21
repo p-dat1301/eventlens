@@ -23,7 +23,7 @@ rag-worker serve ── claims rag_work_jobs (query_run pool | summary pool) ─
 
 | Module | Owns | Notes |
 | --- | --- | --- |
-| `rag` | articles/revisions, provenance, labels, gazetteer, summaries, jobs, sessions, conversations, runs, citations (PostgreSQL, Alembic `rag_0004_news_backend`) | single implementation of catalog filter semantics (`domain/catalog.py` + `infra/postgres/article_catalog.py`) |
+| `rag` | articles/revisions, provenance, labels, gazetteer, summaries, jobs, sessions, conversations, runs, citations (PostgreSQL, Alembic `rag_0004_news_backend` + `rag_0005_review_remediation`) | single implementation of catalog filter semantics (`domain/catalog.py` + `infra/postgres/article_catalog.py`) |
 | `crud` | public catalog routes (Clean Architecture) | no article tables, no DB connection; `application/ports/article_catalog.py` + `infra/rag_catalog_http.py` |
 | `shared.contracts.catalog` | `catalog.v1` wire DTOs | produced by rag-api, validated strictly by crud-api, served unchanged |
 
@@ -116,7 +116,9 @@ text; `EVENTLENS_RAG_CATALOG_CONTENT=withheld` returns `null` +
 `content_policy="withheld"`), `ingested_at`, `updated_at_source`, `language`,
 `version` (`article_version_id` = RAG revision key `sha256:…`,
 `upstream_version_id` = data-team version, `revision_count`) and `labels`
-with provenance. Unknown → `404 article_not_found`; tombstoned → `410
+with provenance. Cards (list and detail) carry `lead_image_url`: the publisher
+CDN URL of the lead image of exactly that upstream version (handoff v2), or
+`null`; the web renders it lazily in a fixed frame with a text fallback. Unknown → `404 article_not_found`; tombstoned → `410
 article_gone`.
 
 `article_summary.v1` is read-only (no model call on GET): `status`,
@@ -141,7 +143,33 @@ transient provider error -> PENDING with backoff 30 s / 120 s (3 attempts) ; oth
 
 The provider response is schema-validated end to end (`choices[0].message
 .content`, `finish_reason="stop"`); any other shape is `malformed_output`
-(FAILED, no retry) and the worker continues with the next job. A storage
+(FAILED, no retry) and the worker continues with the next job.
+
+#### Summary usage and provenance (`rag_0005`)
+
+* **Usage** follows the chat adapter's `UsageStatus` rules. `reported`: both
+  `prompt_tokens` and `completion_tokens` are strict non-negative integers
+  (no boolean, float or numeric string; `total_tokens`, if present, must equal
+  their sum) and are stored as `usage = {input_tokens, output_tokens}`.
+  `missing`: no `usage` or `usage: null`. `invalid`: any other structure or
+  value. `missing`/`invalid` keep a valid summary but store **no numbers**
+  (`usage = NULL`), never `0`; the model is never called again to repair
+  usage. The fixture summarizer records `not_called`. A database CHECK
+  enforces the same rule for new rows.
+* **Model**: `model_id` is the *requested* model (sent in the payload) and
+  `model_version` the operator-declared deployment revision
+  (`EVENTLENS_RAG_SUMMARY_MODEL_VERSION`); neither is a verified weights
+  digest. The provider's `model` string is stored as `reported_model` with
+  `model_match`: `exact` (equals the requested model), `alias` (listed in
+  `EVENTLENS_RAG_SUMMARY_MODEL_ALIASES`, exact names, comma-separated) or
+  `not_reported` (no `model` field; `reported_model = NULL`). Any other
+  reported model fails the job with `model_mismatch` (FAILED, not retried,
+  nothing published): a summary is never stored under the wrong identity.
+* **Older rows** (published before `rag_0005`) keep `usage_status`,
+  `reported_model` and `model_match` = `NULL`, meaning "not recorded": their
+  `usage` was not validated and is not cost evidence. They are not backfilled
+  and stay readable. None of these fields is exposed by the public API
+  (`generator` still shows `model_id`/`model_version`/`prompt_version`). A storage
 error mid-job releases the claim with backoff instead of waiting for the
 lease.
 
@@ -156,7 +184,7 @@ changing that identity.
 | --- | --- | --- |
 | POST | `/api/v1/sessions` | 201 `session.v1`; sets `eventlens_session` cookie (HttpOnly, SameSite=Lax, `Secure` with `EVENTLENS_RAG_SESSION_COOKIE_SECURE=1`) and returns the token once |
 | DELETE | `/api/v1/sessions/current` | revoke |
-| POST | `/api/v1/conversations` | 201 `conversation.v1`, body `{scope, title?}` |
+| POST | `/api/v1/conversations` | 201 `conversation.v1`, body `{scope, title?}`, optional `Idempotency-Key` header |
 | GET | `/api/v1/conversations` | `conversation_list.v1`, `limit`, `cursor` |
 | GET | `/api/v1/conversations/{id}/messages` | `message_list.v1`, `after_sequence`, `limit` |
 | POST | `/api/v1/conversations/{id}/runs` | 202 `run_accepted.v1`, `Idempotency-Key` header, `Location` = `status_url` |
@@ -207,9 +235,39 @@ changing that identity.
   `scope_stale` (`reason=pinned_version_superseded`) instead of silently
   answering from another version; creating such a conversation → `400
   invalid_scope` reason `scope_stale`.
-* History: a short follow-up (≤ 12 words) is retrieved together with the
-  previous user **question** (`previous-question-concat.v1`); earlier answers
-  are never evidence.
+* Standalone greetings and thanks return a short reply with `answer.mode =
+  "conversation"`, `retrieval_mode = "none"` and zero provider calls. The
+  reply is stored as an assistant message. A greeting together with a news
+  question follows the news retrieval path.
+* History (`follow-up-signal.v3`) looks at the last 12 user turns. Continuation
+  signals such as "còn …", "vụ này" and "khi nào?" carry up to three earlier
+  questions from the same topic into retrieval. The chain skips greetings
+  and thanks and stops at a standalone question or an explicit reset. Synthesis
+  targets the current question and receives earlier questions as context.
+  Source passages support the claims. Runs store `retrieval_query`, the
+  history message IDs used, and `audit.history_policy_id` /
+  `audit.history_decision` (`standalone|follow_up|reset`).
+
+### Creating a conversation (idempotent)
+
+* `Idempotency-Key` (optional, printable ASCII 1-200) is scoped to the
+  session **owner** and bound to the canonical request: scope definition +
+  title (SHA-256). One row per `(owner_id, key)` in
+  `rag_conversation_creations`, written in the same transaction as the
+  conversation; the primary key serializes concurrent duplicates and a
+  composite foreign key `(conversation_id, owner_id)` makes a replay unable to
+  return another owner's conversation.
+* Same key + same body → the conversation created first (`201`, same body,
+  `Idempotent-Replayed: true`), answered before re-validating the scope (a
+  pin that became stale in between does not turn a retry into an error).
+  Same key + another body → `409 idempotency_key_reused`. Two owners with the
+  same key never interact.
+* The key's conversation was deleted since → `404 conversation_not_found`
+  (reason `idempotency_key_conversation_deleted`); nothing is recreated, a
+  new intent needs a new key. Session expired/revoked → `401`; the client
+  creates a new session, which is a new owner: the old key does not reach
+  the old session's conversation (that conversation stays inaccessible).
+* Without the header every POST creates (backward compatible).
 
 ### Runs
 
@@ -271,7 +329,7 @@ catalog_unavailable` (+ `Retry-After: 5`, `reason`); malformed upstream body →
 | 400 | `invalid_request`, `timezone_required`, `invalid_publication_range`, `query_too_long`, `too_many_*_ids`, `invalid_topic_id`, `invalid_location_id`, `unknown_topic_id`, `unknown_location_id`, `invalid_sort`, `relevance_requires_query`, `invalid_limit`, `invalid_cursor`, `cursor_mismatch`, `invalid_scope` (+reason), `invalid_question` |
 | 401 | `unauthenticated`, `service_unauthenticated` (internal) |
 | 403 | `access_denied` |
-| 404 | `article_not_found`, `conversation_not_found`, `run_not_found`, `citation_not_found`, `not_found` |
+| 404 | `article_not_found`, `conversation_not_found` (reason `idempotency_key_conversation_deleted` on a create replay), `run_not_found`, `citation_not_found`, `not_found` |
 | 409 | `article_version_stale` (reason = current version), `idempotency_key_reused`, `run_in_progress` |
 | 410 | `article_gone`, `source_stale` |
 | 502 | `catalog_contract_mismatch` |
@@ -289,7 +347,8 @@ catalog_unavailable` (+ `Retry-After: 5`, `reason`); malformed upstream body →
 | `EVENTLENS_CRUD_RAG_TIMEOUT_SECONDS` | crud-api | `3` |
 | `EVENTLENS_RAG_CURSOR_SECRET` | rag-api | random per process (≥ 32 bytes when set) |
 | `EVENTLENS_RAG_ANSWER_PROVIDER` | rag-api, rag-worker | `none` (runs → 503 / failed `model_unavailable`); `fixture` (explicit demo: deterministic fake synthesizer, answers carry `mode="fixture"`); `live` (placeholder: live synthesis not implemented, runs fail `model_unavailable`) |
-| `EVENTLENS_RAG_SUMMARY_PROVIDER` | rag-worker | `none` (jobs stay pending); `fixture` (explicit demo, identity `fixture-summarizer`); `openai-compatible` (+ `EVENTLENS_RAG_SUMMARY_BASE_URL`, `_MODEL`, `_MODEL_VERSION`, optional `_API_KEY`) |
+| `EVENTLENS_RAG_SUMMARY_PROVIDER` | rag-worker | `none` (jobs stay pending); `fixture` (explicit demo, identity `fixture-summarizer`); `openai-compatible` (+ `EVENTLENS_RAG_SUMMARY_BASE_URL`, `_MODEL`, `_MODEL_VERSION`, optional `_API_KEY`, optional `_MODEL_ALIASES`) |
+| `EVENTLENS_RAG_SUMMARY_MODEL_ALIASES` | rag-worker | comma list of exact provider `model` names accepted besides `_MODEL` (recorded as `model_match=alias`); empty = only `_MODEL` |
 | `EVENTLENS_RAG_TRUSTED_ENRICHMENT_MODELS` | rag-worker | comma list of enrichment `model_version`s allowed to become labels; empty = none |
 | `EVENTLENS_RAG_SESSION_COOKIE_SECURE` | rag-api | `0` (set `1` behind HTTPS) |
 | `EVENTLENS_RAG_CATALOG_CONTENT` | rag-api | `full` \| `withheld` |
@@ -347,6 +406,29 @@ REF=$(curl -s "$R/api/v1/runs/$RUN" -H "Authorization: Bearer $TOKEN" | jq -r '.
 VIEW=$(curl -s -X POST "$R$REF" -H "Authorization: Bearer $TOKEN" | jq -r .viewer_url)
 curl -s "$R$VIEW"
 ```
+
+### Browser E2E on a disposable stack
+
+```sh
+make news-e2e                      # = sh scripts/news/e2e.sh none ; sh scripts/news/e2e.sh fixture
+```
+
+`scripts/news/e2e.sh <mode>` builds the images from the checkout into a
+per-run Compose project (`docker/news-e2e.compose.yaml`: PostgreSQL on tmpfs,
+random per-run secrets kept in the environment, only the web port published
+on an ephemeral loopback port), migrates, loads the deterministic fixture
+corpus (`fixtures/rag/articles`, 30 synthetic articles; no handoff, no
+`Downloads`, no `.private`), starts rag-api, crud-api, rag-worker and the
+production web image (Nginx reverse proxy), waits with deadlines
+(`NEWS_E2E_READY_SECONDS`, default 180 s; fixture mode also waits until every
+fixture summary is published) and runs `e2e/news.e2e.ts` in that AI mode with
+a JUnit report. The gate fails on any failure, error or **skip** (mode-only
+tests are registered only in their mode, so a skip is never expected). Logs,
+`steps.tsv`, JUnit, failure screenshots and `cleanup.tsv` (containers/volumes
+left = 0) go to `$NEWS_E2E_OUT` (default `.omo/evidence/news-e2e/<run>/<mode>`);
+the stack is removed even when a step fails. CI runs the same script
+(`news-e2e` job, matrix `none`/`fixture`). Passing it says the flows work on
+the fixture corpus; it says nothing about answer quality.
 
 ## 7. Reverse proxy
 

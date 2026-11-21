@@ -30,6 +30,17 @@ eventlens-worker = "backend.compat.worker_alias:main"
 requires = ["uv_build>=0.12.5,<0.13.0"]
 build-backend = "uv_build"
 
+# Linux images (rag-worker tagging) use CPU-only torch wheels; the default
+# PyPI Linux wheels pull ~8 GB of CUDA libraries the CPU worker never uses.
+# macOS keeps the PyPI wheel (CPU/MPS, no CUDA).
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [{ index = "pytorch-cpu", marker = "sys_platform == 'linux'" }]
+
 [tool.uv.build-backend]
 module-root = "src"
 module-name = "backend"
@@ -48,6 +59,15 @@ dev = [
 # images never install this group; weights load from the local HF cache.
 bench = [
     "sentence-transformers>=5.1,<6",
+    "torch>=2.8,<3",
+    "transformers>=4.56,<5",
+]
+# CPU topic classifier for the rag-worker `tag` command (E5-small + linear
+# head candidate, fastText baseline). Optional: the API and every other
+# command run without it; weights load from a local directory, never at call time.
+tagging = [
+    "fasttext>=0.9.3,<0.10",
+    "numpy>=1.26,<3",
     "torch>=2.8,<3",
     "transformers>=4.56,<5",
 ]

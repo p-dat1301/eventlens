@@ -9,6 +9,7 @@ from backend.rag.domain.summary import (
     SummaryResult,
     SummarySource,
 )
+from backend.rag.domain.synthesis import ProviderUsage, UsageStatus
 from backend.rag.domain.work_jobs import JobFence
 
 
@@ -23,11 +24,16 @@ class SummaryModelRequest:
 
 @dataclass(frozen=True, slots=True)
 class SummaryModelResponse:
-    """Untrusted model content; parsed strictly by the application."""
+    """Untrusted model content; parsed strictly by the application.
+
+    ``usage``/``usage_status`` follow ``UsageStatus`` (numbers only when
+    ``reported``); ``reported_model`` is the provider's ``model`` string, if any.
+    """
 
     content: str
-    usage: dict[str, int] | None
+    usage: ProviderUsage | None
     reported_model: str | None
+    usage_status: UsageStatus = UsageStatus.MISSING
 
 
 class ArticleSummaryModelPort(Protocol):
@@ -36,6 +42,14 @@ class ArticleSummaryModelPort(Protocol):
     @property
     def identity(self) -> SummaryModelIdentity:
         """Configured model/prompt identity."""
+        ...
+
+    @property
+    def reported_aliases(self) -> frozenset[str]:
+        """Provider model names accepted besides ``identity.model_id``.
+
+        Explicit configuration only (e.g. a dated snapshot behind an alias).
+        """
         ...
 
     def summarize(self, request: SummaryModelRequest) -> SummaryModelResponse:

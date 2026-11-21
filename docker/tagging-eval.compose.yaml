@@ -1,0 +1,46 @@
+# Throwaway evaluation stack for topic tagging operations
+# (scripts/rag/tagging-ops-e2e.sh): PostgreSQL (database rag_eval) and the
+# tagging worker image, with the model volume mounted read-only. Labels are
+# published only when TAGGING_TRUSTED lists the model version AND
+# TAGGING_TRUST_SCOPE=eval (silver-trained artifacts are never trusted by default).
+name: ${TAGGING_PROJECT:-eventlens-tagging-eval}
+
+services:
+  postgres:
+    image: pgvector/pgvector:0.8.0-pg17
+    environment:
+      POSTGRES_DB: rag_eval
+      POSTGRES_USER: rag_eval
+      POSTGRES_PASSWORD: rag-eval-only
+    tmpfs: [/var/lib/postgresql/data]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U rag_eval -d rag_eval"]
+      interval: 1s
+      timeout: 3s
+      retries: 40
+    ports:
+      - "127.0.0.1::5432"
+
+  worker:
+    build:
+      context: ..
+      dockerfile: docker/rag-worker-tagging.Dockerfile
+    image: eventlens-rag-worker-tagging:local
+    command: ["serve", "--query-workers", "0", "--summary-workers", "0",
+              "--tag-seconds", "2", "--label-sync-seconds", "60"]
+    environment:
+      EVENTLENS_RAG_DATABASE_URL: postgresql://rag_eval:rag-eval-only@postgres:5432/rag_eval
+      EVENTLENS_RAG_TRUSTED_TOPIC_CLASSIFIERS: ${TAGGING_TRUSTED:-}
+      EVENTLENS_RAG_TOPIC_TRUST_SCOPE: ${TAGGING_TRUST_SCOPE:-}
+      OMP_NUM_THREADS: "4"
+    volumes:
+      - topic-models:/models:ro
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+
+volumes:
+  topic-models:
+    external: true
+    name: ${TAGGING_MODELS_VOLUME:-eventlens-topic-models}

@@ -15,7 +15,7 @@ Design system: [`DESIGN.md`](DESIGN.md). Backend contract: `docs/news-backend.md
 | `src/news/`, `src/article/`, `src/chat/` | pages, hooks (`useFeed`, `useArticleSummary`, `useThread`, `useCitationViewer`) |
 | `src/briefing/` | legacy `/briefing` workspace (unchanged contract) |
 | `e2e/layout.e2e.ts` | browser suite for `/analyst` (stubbed API, runs in CI) |
-| `e2e/news.e2e.ts` | browser suite against a **running stack** (real APIs) |
+| `e2e/news.e2e.ts` | browser suite against a **running stack** (real APIs); CI builds a disposable one (`scripts/news/e2e.sh`) |
 | `e2e/visual-qa.ts` | screenshot sweep for manual review (writes to a gitignored folder) |
 | `e2e/ui-check.ts` | hands-on check: clicks the main flows at 390/768/1280/200 % zoom, keyboard, reduced motion, facets down; screenshots to a gitignored folder |
 
@@ -86,23 +86,34 @@ API container is reached without restarting the web container.
 bun test                    # unit + component (happy-dom), API mocked per test
 bun run check && bun run typecheck && bun run build
 bun run test:e2e            # /analyst browser suite (stubbed API) — CI
-EVENTLENS_BROWSER=chromium EVENTLENS_E2E_AI_MODE=fixture bun run test:e2e:live   # real stack at :18080
+(cd ../../.. && make news-e2e)  # disposable stack from the checkout, modes none + fixture — CI
+EVENTLENS_BROWSER=chromium EVENTLENS_E2E_AI_MODE=fixture bun run test:e2e:live   # existing stack at :18080
 EVENTLENS_E2E_BASE_URL=http://127.0.0.1:5180 …                                    # or against Vite
 bun e2e/visual-qa.ts http://127.0.0.1:18080 ../../../.private/news-frontend-qa <label>
 ```
 
-`test:e2e:live` asserts the mode it is told (`none` or `fixture`); it does not switch it.
-Only two of its cases mock the network (marked `MOCK`): a refused connection (error + retry)
-and a labelled fixture catalog for topic/location/date combinations (the real corpus has no
-trusted labels yet).
+`test:e2e:live` requires `EVENTLENS_E2E_AI_MODE` (`none` or `fixture`) and checks it against
+the stack through the API; it does not switch it. Tests that only apply to one mode are
+registered only in that mode (no skips). Fixture-mode tests that need a run to stay queued
+(cancel, offline → reconnect, delete from another tab) pause/resume the worker container
+given in `EVENTLENS_E2E_WORKER_CONTAINER`. Cases marked `MOCK` use Playwright routing: a
+refused connection (error + retry), a labelled fixture catalog for topic/location/date
+combinations (the corpus has no trusted labels yet), and a create whose response is lost
+after the server stored it (retry with the same key opens the same conversation).
+Questions are built from the first article's title so lexical retrieval finds evidence in any
+corpus.
 
 ## Behaviour notes
 
 - Chat entry points (feed sidebar/inline link, "Hỏi về bài này", "Hỏi về phiên bản hiện tại")
   open a **draft** at `/chat?…` (`scope=filtered&<feed filter keys>` or
   `article=<id>&version=<sha256:…>`); the conversation is created only when the first question
-  is sent, with the question as its title. The id and a new Idempotency-Key are stored
-  (sessionStorage, same-tab memory fallback) before the run is submitted; retries reuse both.
+  is sent, with the question as its title. The create carries its own Idempotency-Key, kept
+  (in memory) while the outcome is uncertain: sending the same question again replays the
+  conversation the server may already have made; a changed question/scope, a definitive
+  error or a success starts a new intent with a new key. Then the id and a new run
+  Idempotency-Key are stored (sessionStorage, same-tab memory fallback) before the run is
+  submitted; retries reuse both.
 - The feed never shows `summary_preview` (no provenance on the card, see API gaps).
 
 - Session: `POST /api/v1/sessions` only after a `401`, shared by concurrent calls (single
@@ -112,14 +123,27 @@ trusted labels yet).
   `sessionStorage`) when the server's answer is unknown (timeout/network/5xx); new question →
   new key. `409 run_in_progress` reloads history and follows the real active run. Cancel shows
   "Đã hủy" only when the run status is `cancelled`.
-- Polling: runs 1 s × 1.5 up to 5 s (≤ 11 min); pending summaries 2 s × 1.6 up to 30 s
-  (12 reads, then "Kiểm tra lại"); one request at a time, paused while the tab is hidden,
-  immediate re-sync when visible, stopped on unmount.
+- Polling: runs 1 s × 1.5 up to 5 s; pending summaries 2 s × 1.6 up to 30 s (12 reads, then
+  "Kiểm tra lại"). One request at a time, paused while the tab is hidden **or the browser is
+  offline**; coming back (visible and online) always syncs at once, even after the budget.
+  The run *monitoring window* is 11 min of foreground (visible + online) time — a client
+  limit, not the backend's processing deadline (queue deadline 10 min, attempts/leases on the
+  server). When it ends the run shows "Chưa xác nhận trạng thái mới nhất" with
+  "Kiểm tra lại" (a fresh read + a new window; never a new run). Stopped on unmount
+  (timers, listeners, in-flight request).
+- Run sync state is kept apart from the run's server status (`thread.ts`): a failed read never
+  makes a run failed/cancelled. Transient errors (network, 5xx, timeout) keep polling with
+  "Chưa cập nhật được trạng thái — đang thử lại…" over the last snapshot. `404`/`403`
+  (deleted in another tab, session replaced) marks the run unavailable — no spinner, a link
+  back to the list, composer unlocked — and re-reads the conversation, which shows
+  "Không mở được hội thoại" if it is gone; the sidebar list is refreshed.
+- Deleting a conversation is a soft delete ("Xóa hội thoại": access ends, data is not
+  physically removed yet).
 - Dates: calendar days in Asia/Ho_Chi_Minh → `[after, before)` UTC instants with offset.
 - Spans: offsets are Unicode code points (`Array.from`), checked against the displayed
   version and excerpt before highlighting.
 
-## Limits (state on 2026-11-03)
+## Limits (state on 2026-11-04)
 
 - **No real model is connected.** Mode `none`: runs are refused with `503 model_unavailable`
   and summaries stay `pending` (the UI says so). Mode `fixture`: deterministic fake answers
@@ -141,11 +165,11 @@ trusted labels yet).
    (handled, single flight).
 3. No "active run" field on the conversation: after `409 run_in_progress` or a reload the UI
    derives it from the message history and `GET /runs/{id}`.
-4. The OpenAPI of rag-api lists only `422` for errors (FastAPI default) while the routes answer
-   `api_error.v1` with 400/401/403/404/409/410/503; the UI follows `docs/news-backend.md` §4.
-5. `POST /api/v1/conversations` has no idempotency: a create whose response is lost may leave
-   an empty conversation; the UI does not retry it by itself and refreshes the list, but
-   exactly-once is not guaranteed.
+4. The chat routes of rag-api now document their `api_error.v1` responses (400/401/404/409/
+   503) in OpenAPI; FastAPI still adds its default `422` entry, which these routes never
+   return (validation errors are `400 invalid_request`).
+5. ~~`POST /api/v1/conversations` has no idempotency~~ — fixed 2026-11-04: `Idempotency-Key`
+   (owner-scoped, bound to scope + title); see `docs/news-backend.md` §3.
 6. Facets cannot tell "no labelled article in this result" from "the corpus has no labels";
    the drawer only states the former.
 7. `/briefing/sources/{ref}` errors keep the legacy `briefing_error.v1` envelope while

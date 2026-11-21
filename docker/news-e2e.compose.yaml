@@ -1,0 +1,82 @@
+# Disposable news stack for the browser E2E gate (scripts/news/e2e.sh):
+# PostgreSQL on tmpfs, rag-api, crud-api, rag-worker serve and the production
+# web image (Nginx, same origin), all built from the current checkout. One
+# Compose project per run (eventlens-news-e2e-<mode>-<run>); secrets are
+# generated per run by the script and never written to disk. No volume, no
+# host folder, no .private file, no provider credential: AI is `none` or the
+# explicit `fixture` simulation. Only the web port is published (ephemeral,
+# loopback); the script reads it back with `docker compose port`.
+
+x-backend-env: &backend-env
+  EVENTLENS_RAG_DATABASE_URL: postgresql://eventlens_e2e:${NEWS_E2E_DB_PASSWORD:?run scripts/news/e2e.sh}@postgres:5432/eventlens_e2e
+  EVENTLENS_API_RAG_DATABASE_URL: postgresql://eventlens_e2e:${NEWS_E2E_DB_PASSWORD}@postgres:5432/eventlens_e2e
+  EVENTLENS_RAG_INTERNAL_SERVICE_TOKEN: ${NEWS_E2E_SERVICE_TOKEN:?run scripts/news/e2e.sh}
+  EVENTLENS_RAG_CURSOR_SECRET: ${NEWS_E2E_CURSOR_SECRET:?run scripts/news/e2e.sh}
+  EVENTLENS_RAG_ANSWER_PROVIDER: ${NEWS_E2E_AI_MODE:?none or fixture}
+  EVENTLENS_RAG_SUMMARY_PROVIDER: ${NEWS_E2E_AI_MODE}
+
+services:
+  postgres:
+    image: pgvector/pgvector:0.8.0-pg17
+    environment:
+      POSTGRES_DB: eventlens_e2e
+      POSTGRES_USER: eventlens_e2e
+      POSTGRES_PASSWORD: ${NEWS_E2E_DB_PASSWORD}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U eventlens_e2e -d eventlens_e2e"]
+      interval: 1s
+      timeout: 3s
+      retries: 60
+    tmpfs:
+      - /var/lib/postgresql/data
+
+  rag-api:
+    build:
+      context: ..
+      dockerfile: docker/rag-api.Dockerfile
+    image: ${COMPOSE_PROJECT_NAME}-backend:local
+    environment: *backend-env
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8001/health', timeout=2)"]
+      interval: 2s
+      timeout: 3s
+      retries: 60
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  crud-api:
+    image: ${COMPOSE_PROJECT_NAME}-backend:local
+    command: ["uv", "run", "--no-dev", "uvicorn", "backend.crud.main:app", "--host", "0.0.0.0", "--port", "8000"]
+    environment:
+      EVENTLENS_CRUD_RAG_CATALOG_URL: http://rag-api:8001
+      EVENTLENS_CRUD_RAG_SERVICE_TOKEN: ${NEWS_E2E_SERVICE_TOKEN}
+    depends_on:
+      rag-api:
+        condition: service_healthy
+
+  rag-worker:
+    image: ${COMPOSE_PROJECT_NAME}-backend:local
+    command: ["uv", "run", "--no-dev", "eventlens-rag-worker", "serve"]
+    environment: *backend-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  # One-off CLI (migrate, load-fixtures); never started by `up`.
+  tools:
+    image: ${COMPOSE_PROJECT_NAME}-backend:local
+    entrypoint: ["uv", "run", "--no-dev"]
+    environment: *backend-env
+    profiles: ["tools"]
+
+  web:
+    build:
+      context: ..
+      dockerfile: docker/web.Dockerfile
+    image: ${COMPOSE_PROJECT_NAME}-web:local
+    ports:
+      - "127.0.0.1::80"
+    depends_on:
+      - crud-api
+      - rag-api

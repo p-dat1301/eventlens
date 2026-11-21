@@ -3,12 +3,14 @@ import { useCallback, useEffect, useReducer, useRef } from "react"
 import type { ChatClient, Conversation, Message } from "../api/chat"
 import { isTerminal } from "../api/chat"
 import type { ApiResult } from "../api/http"
+import type { PollEnvironment } from "../app/services"
 import { newUuid } from "../lib/hooks"
 import { backoff, startPoller } from "../lib/poller"
 import { readPending, writePending } from "./pending"
 import {
   activeRun,
   initialThread,
+  isGone,
   isUncertain,
   type Submission,
   threadReducer,
@@ -19,7 +21,14 @@ import {
 // so nothing from conversation A can be applied to B):
 // - history: all message pages, then each run's state (bounded concurrency);
 // - the single active run is polled with backoff, paused while the tab is
-//   hidden, until completed/failed/cancelled;
+//   hidden or offline, until completed/failed/cancelled. Polling is the
+//   client's *monitoring window* (RUN_POLL.maxDurationMs of foreground time),
+//   not the backend's processing deadline: when the window ends the run is
+//   shown as unconfirmed with a retry, never as failed;
+// - a failed poll changes only the sync state: transient errors keep polling
+//   with a visible note; 404/403 marks the run unavailable and re-reads the
+//   conversation (deleted in another tab, or the session expired) — see
+//   thread.ts;
 // - a question keeps one Idempotency-Key across retries (also across reload,
 //   via sessionStorage) until the server answers definitively; a new question
 //   gets a new key;
@@ -56,7 +65,12 @@ const loadAllMessages = async (
 export const useThread = (
   chat: ChatClient,
   conversationId: string,
-  options: { readonly pollDelays?: (attempt: number) => number } = {},
+  options: {
+    readonly pollDelays?: (attempt: number) => number
+    readonly poll?: PollEnvironment
+    /** Called when the run poll learns the conversation may be gone (404/403). */
+    readonly onGone?: () => void
+  } = {},
 ) => {
   const [state, dispatch] = useReducer(threadReducer, initialThread, (initial) => {
     const pending = readPending(conversationId)
@@ -85,6 +99,8 @@ export const useThread = (
   const mounted = useRef(true)
   const stateRef = useRef(state)
   stateRef.current = state
+  const onGoneRef = useRef(options.onGone)
+  onGoneRef.current = options.onGone
 
   useEffect(() => {
     mounted.current = true
@@ -148,30 +164,39 @@ export const useThread = (
   const active = activeRun(state)
   const activeId = active?.runId ?? null
   const activePath = active?.statusUrl ?? null
+  // A retry (epoch > 0) reads at once; the first poll follows a fresh read.
+  const activeEpoch = active?.syncEpoch ?? 0
   const pollDelays = options.pollDelays ?? RUN_POLL.delays
+  const pollEnv = options.poll
   useEffect(() => {
     if (activeId === null || activePath === null) return
     return startPoller({
       delays: pollDelays,
       maxDurationMs: RUN_POLL.maxDurationMs,
-      immediate: false,
+      immediate: activeEpoch > 0,
+      ...pollEnv,
+      onExhausted: () => dispatch({ type: "run_unconfirmed", runId: activeId }),
       tick: async (signal) => {
         const result = await chat.run(activePath, signal)
         if (signal.aborted) return "done"
         if (!result.ok) {
           if (result.failure.kind === "cancelled") return "done"
-          // Transient errors keep polling (backoff); a 404 means the run is gone.
-          if (result.failure.kind === "api" && result.failure.status === 404) {
+          if (isGone(result.failure)) {
+            // Gone or no longer ours: check whether the conversation still is.
             dispatch({ type: "run_failed", runId: activeId, failure: result.failure })
+            reload()
+            onGoneRef.current?.()
             return "done"
           }
+          // Transient (network, 5xx, timeout): keep polling with backoff, say so.
+          dispatch({ type: "run_sync_issue", runId: activeId, failure: result.failure })
           return "continue"
         }
         dispatch({ type: "run", run: result.data })
         return isTerminal(result.data.status) ? "done" : "continue"
       },
     })
-  }, [chat, activeId, activePath, pollDelays])
+  }, [chat, activeId, activePath, activeEpoch, pollDelays, pollEnv])
 
   const send = useCallback(
     async (key: string, question: string) => {
@@ -259,7 +284,8 @@ export const useThread = (
     [chat],
   )
 
-  // Re-read a run whose state could not be loaded (not a new question).
+  // Re-read a run whose state could not be loaded or is unconfirmed (not a new
+  // question): hydration or a fresh poll with an immediate read.
   const retryRun = useCallback((runId: string) => dispatch({ type: "run_retry", runId }), [])
 
   return {

@@ -1,10 +1,11 @@
 import type { ArticleCard } from "../api/catalog"
 import { formatDateTime, formatTime } from "../lib/dates"
 import { Link } from "../lib/router"
+import { httpsImage, LeadImage } from "./LeadImage"
 
-// Typography-first story: no image (the API has none, and stock photos would
-// misrepresent real news). Only fields the API returns are shown: publisher,
-// publish time, title, and labels when there are any. `summary_preview` is
+// Typography-first story. The publisher's lead image is shown only when the API
+// returns one (never a stock or placeholder picture). Only fields the API
+// returns are shown: publisher, publish time, title, and labels when any. `summary_preview` is
 // deliberately not rendered: the card carries no generator identity, so a
 // simulated (fixture) preview could not be told apart from a real model's
 // before the article is opened. It returns once the API provides provenance.
@@ -21,8 +22,13 @@ export const ArticleItem = ({ article, timeOnly, headingLevel }: Props) => {
   const labels = [...article.topics.map((t) => t.name), ...article.locations.map((l) => l.name)]
   const title = article.title.trim() === "" ? "(Bài không có tiêu đề)" : article.title
   const time = timeOnly ? formatTime(article.published_at) : null
+  const image = httpsImage(article.lead_image_url)
   return (
-    <article className="story" data-article-id={article.article_id}>
+    <article
+      className={image === null ? "story" : "story has-image"}
+      data-article-id={article.article_id}
+    >
+      <LeadImage url={image} variant="thumb" />
       <Heading className="story-title">
         {/* Title is clamped visually on small screens; the link text stays complete. */}
         <Link className="story-link" to={`/articles/${article.article_id}`}>

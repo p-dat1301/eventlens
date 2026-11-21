@@ -195,8 +195,9 @@ def test_infra_never_imports_delivery_or_composition() -> None:
 def test_only_composition_and_entry_points_reach_rag_adapters() -> None:
     # Given: outside infra, only the composition root wires adapters; worker and
     # maintenance entry points also map typed storage errors to exit codes. The
-    # T9 evaluation package is an outer-ring harness like cli_main.
-    allowed = {"composition.py", "worker_main.py", "cli_main.py"}
+    # T9 evaluation package is an outer-ring harness like cli_main. live.py is
+    # the composition root's live-provider half (pinned trust, adapters).
+    allowed = {"composition.py", "live.py", "worker_main.py", "cli_main.py"}
 
     # When
     importers = sorted(

@@ -3,6 +3,7 @@
 import json
 from collections import Counter
 from hashlib import sha256
+from typing import cast
 from uuid import uuid4
 
 EXPORTED = "2026-10-26T14:26:14Z"
@@ -74,3 +75,31 @@ def batch(
     }
     manifest.update(manifest_overrides)
     return articles, json.dumps(manifest).encode()
+
+
+def record_v2(**overrides: object) -> dict[str, object]:
+    """``eventlens-rag-handoff-v2`` record: v1 plus ``lead_image_url``."""
+    image = f"https://cdn.example.vn/anh-{uuid4().hex[:8]}.jpg"
+    return record(**{"lead_image_url": image, **overrides})
+
+
+def batch_v2(
+    records: list[dict[str, object]], **manifest_overrides: object
+) -> tuple[bytes, bytes]:
+    """v2 batch; image counts and exclusions are derived unless overridden."""
+    articles, manifest = batch(records)
+    payload = cast("dict[str, object]", json.loads(manifest))
+    selection = cast("dict[str, object]", payload["selection"])
+    images = sum(1 for item in records if item.get("lead_image_url"))
+    payload.update(
+        schema_version="eventlens-rag-handoff-v2",
+        lead_image_url_count=images,
+        missing_lead_image_url_count=len(records) - images,
+        selection={
+            **selection,
+            "exclude_export_ids": ["earlier-batch"],
+            "excluded_article_count": 0,
+        },
+    )
+    payload.update(manifest_overrides)
+    return articles, json.dumps(payload).encode()

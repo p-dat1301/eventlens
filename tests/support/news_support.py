@@ -22,6 +22,7 @@ from backend.rag.domain.summary import (
     SummaryResult,
     SummarySource,
 )
+from backend.rag.domain.synthesis import ProviderUsage, UsageStatus
 from backend.rag.domain.work_jobs import (
     ClaimedWorkJob,
     ExpiredWorkJob,
@@ -59,6 +60,7 @@ class ScriptedSummarizer:
         default_factory=list[SummaryModelRequest]
     )
     identity: SummaryModelIdentity = SCRIPTED
+    reported_aliases: frozenset[str] = frozenset()
 
     def summarize(self, request: SummaryModelRequest) -> SummaryModelResponse:
         """Pop the next scripted behaviour."""
@@ -66,7 +68,9 @@ class ScriptedSummarizer:
         item = self.outputs.pop(0)
         if isinstance(item, SummaryFailureCode):
             raise SummaryProviderError(item)
-        return SummaryModelResponse(item, {"input_tokens": 10}, "scripted")
+        return SummaryModelResponse(
+            item, ProviderUsage(10, 4), "scripted", UsageStatus.REPORTED
+        )
 
 
 @dataclass(slots=True)
@@ -180,6 +184,9 @@ class MemorySummaries:
     published: list[tuple[UUID, str, SummaryResult]] = field(
         default_factory=list[tuple[UUID, str, SummaryResult]]
     )
+    identities: list[SummaryModelIdentity] = field(
+        default_factory=list[SummaryModelIdentity]
+    )
 
     def add(self, content: str = CONTENT) -> SummarySource:
         """Store and make current one revision."""
@@ -209,13 +216,14 @@ class MemorySummaries:
         result: SummaryResult,
     ) -> PublishResult:
         """Fenced, version-checked publication."""
-        del identity, policy_id, schema_version
+        del policy_id, schema_version
         if self.queue.owned(fence) is None:
             return "lost"
         if not self.is_current(source.article_id, source.content_hash):
             _ = self.queue.mark(fence, "STALE", "revision_superseded")
             return "stale"
         self.published.append((source.article_id, source.content_hash, result))
+        self.identities.append(identity)
         _ = self.queue.complete(fence)
         return "published"
 
@@ -234,10 +242,18 @@ class MemoryRuns:
     )
     cancel_flags: set[UUID] = field(default_factory=set[UUID])
 
-    def add(self, question: str, scope: dict[str, object]) -> UUID:
-        """One queued run."""
+    def add(
+        self,
+        question: str,
+        scope: dict[str, object],
+        previous: tuple[str, ...] = (),
+    ) -> UUID:
+        """One queued run; ``previous``: earlier questions, oldest first."""
         run_id = uuid4()
-        self.works[run_id] = RunWork(run_id, uuid4(), uuid4(), question, scope, (), ())
+        ids = tuple(str(uuid4()) for _ in previous)
+        self.works[run_id] = RunWork(
+            run_id, uuid4(), uuid4(), question, scope, previous, ids
+        )
         self.status[run_id] = "queued"
         return run_id
 

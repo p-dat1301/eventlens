@@ -158,6 +158,14 @@ NEWS_OBJECTS = (
     "rag_messages",
     "rag_run_citations",
     "rag_schedule_summary",
+    # rag_0005_review_remediation (summary provenance, create idempotency).
+    "rag_conversation_creations",
+    # rag_0007_topic_classifier (lead image URL per upstream version).
+    "rag_source_version_images",
+    "rag_source_version_image_immutable",
+    # rag_0007_topic_classifier (taxonomy v2, classifier results/labels).
+    "rag_topic_classifications",
+    "rag_topic_classification_immutable",
 )
 
 
@@ -166,7 +174,7 @@ def test_head_only_adds_the_search_platform_objects(new_schema: NewSchema) -> No
     fresh, legacy = new_schema(), new_schema()
 
     # When
-    assert upgrade_head(fresh) == head_revision() == "rag_0004_news_backend"
+    assert upgrade_head(fresh) == head_revision() == "rag_0007_topic_classifier"
     migrate(legacy, SQL_DIR)
 
     # Then: every drift is a new search-platform or news-backend object.

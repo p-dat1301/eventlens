@@ -104,6 +104,13 @@ class BriefingWorkflowError(RuntimeError):
         super().__init__("briefing workflow returned no result")
 
 
+def _synthesis_query(invocation: BriefingInvocation) -> BriefingQuery:
+    """The query synthesis answers: retrieval text unless a target is given."""
+    if invocation.answer_question is None:
+        return invocation.query
+    return invocation.query.model_copy(update={"query": invocation.answer_question})
+
+
 def _admit(control: QueryControl) -> None:
     try:
         control.admit()
@@ -144,7 +151,7 @@ class BriefingServices:
         if not self.access.allows(invocation.caller):
             raise SynthesisAccessDeniedError
         return PrepareSynthesis(self.tokens, self.policy).execute(
-            invocation.query, invocation.ledger
+            _synthesis_query(invocation), invocation.ledger
         )
 
     def retrieve(
@@ -280,7 +287,7 @@ class BriefingServices:
     ) -> SynthesisResult:
         """T6 grounded synthesis (or no-call abstention)."""
         return self.synthesizer.execute(
-            invocation.query,
+            _synthesis_query(invocation),
             retrieval,
             invocation.caller,
             invocation.control,
@@ -383,13 +390,16 @@ class BriefingUseCase:
         caller: CallerScope | None = None,
         control: QueryControl | None = None,
         scope: ArticleRestriction | None = None,
+        answer_question: str | None = None,
     ) -> BriefingOutcome:
         """Run one isolated briefing; typed failures propagate unchanged.
 
         ``caller`` comes from the server-side caller resolver; it defaults to
         the composed caller and is never taken from the request body.
         ``scope`` is a server-resolved article restriction (conversation runs);
-        ``/briefing`` never passes one.
+        ``/briefing`` never passes one. ``answer_question``: the question
+        synthesis answers when retrieval searches a widened text (conversation
+        follow-ups); never taken from a request body.
         """
         caller = caller if caller is not None else self.caller
         control = control if control is not None else self.new_control()
@@ -410,6 +420,7 @@ class BriefingUseCase:
                 ledger=RequestTokenLedger(self.services.tokens, self.services.policy),
                 lease=lease,
                 scope=scope,
+                answer_question=answer_question,
             )
             run = self.workflow.run(invocation)
         finally:

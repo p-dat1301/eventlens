@@ -1,0 +1,37 @@
+# Live OpenAI overlay for docker/news-demo.compose.yaml (scripts/news/demo.sh
+# mode live). Only rag-worker and the one-off tools container receive the key,
+# as a Compose secret file mounted at /run/secrets/openai_api_key; it never
+# enters an image, an environment variable or a log. rag-api only needs to know
+# that answers are enabled. Live activation still has to pass every policy
+# check (pinned policy digest, endpoint, models, tokenizer, cost basis).
+#
+# Summaries stay off unless NEWS_DEMO_LIVE_SUMMARY=live: the summary trigger
+# schedules a job for every new revision, so enabling it summarizes the whole
+# corpus with gpt-4o.
+x-live-env: &live-env
+  EVENTLENS_RAG_ANSWER_PROVIDER: live
+  EVENTLENS_RAG_EMBEDDING_PROVIDER: live
+  EVENTLENS_RAG_SUMMARY_PROVIDER: ${NEWS_DEMO_LIVE_SUMMARY:-none}
+  EVENTLENS_OPENAI_BASE_URL: https://api.openai.com/v1
+  EVENTLENS_CHAT_MODEL: gpt-4o
+  EVENTLENS_EMBEDDING_MODEL: text-embedding-3-small
+  EVENTLENS_OPENAI_API_KEY_FILE: /run/secrets/openai_api_key
+
+services:
+  rag-api:
+    environment:
+      EVENTLENS_RAG_ANSWER_PROVIDER: live
+      EVENTLENS_RAG_SUMMARY_PROVIDER: ${NEWS_DEMO_LIVE_SUMMARY:-none}
+
+  rag-worker:
+    environment: *live-env
+    secrets: [openai_api_key]
+
+  tools:
+    environment: *live-env
+    secrets: [openai_api_key]
+
+secrets:
+  openai_api_key:
+    # Raw key or dotenv file (OPENAI_API_KEY=...); path relative to docker/.
+    file: ${NEWS_DEMO_OPENAI_KEY_FILE:-../.private/openai.env}

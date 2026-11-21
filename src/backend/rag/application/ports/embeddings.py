@@ -1,7 +1,7 @@
 """Embedding boundary with fixed baseline dimension."""
 
 from collections.abc import Sequence
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from backend.rag.domain.embedding import EmbeddingVector
 from backend.rag.domain.search_embedding import SearchEmbeddingIdentity
@@ -12,6 +12,15 @@ class EmbeddingPort(Protocol):
 
     def embed(self, text: str) -> EmbeddingVector:
         """Embed one normalized text input."""
+        ...
+
+
+@runtime_checkable
+class ManyTextsEmbeddingPort(Protocol):
+    """Optional ``EmbeddingPort`` extension: many texts per provider request."""
+
+    def embed_many(self, texts: Sequence[str]) -> tuple[EmbeddingVector, ...]:
+        """One vector per text, in order."""
         ...
 
 

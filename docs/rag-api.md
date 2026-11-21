@@ -14,7 +14,7 @@ binding is loopback only (`make rag-api` / `uv run eventlens-rag-api` →
 | `GET` | `/briefing/sources/{source_ref}` | Internal read-only source viewer for one citation (D37) |
 | `GET` | `/internal/v1/catalog/{articles,articles/{id},articles/{id}/summary,facets,topics,locations,sources}` | Internal catalog for crud-api (service token; never proxied publicly) |
 | `POST`/`DELETE` | `/api/v1/sessions`, `/api/v1/sessions/current` | Server-side demo session (cookie or bearer token) |
-| `POST`/`GET`/`DELETE` | `/api/v1/conversations`, `/api/v1/conversations/{id}`, `/api/v1/conversations/{id}/messages` | Owner-scoped conversations with a frozen scope definition |
+| `POST`/`GET`/`DELETE` | `/api/v1/conversations`, `/api/v1/conversations/{id}`, `/api/v1/conversations/{id}/messages` | Owner-scoped conversations with a frozen scope definition; create accepts an owner-scoped `Idempotency-Key` (replay / `409` / `404` after delete, `docs/news-backend.md` §3) |
 | `POST` | `/api/v1/conversations/{id}/runs` | Durable run, `202` + `status_url`, `Idempotency-Key` |
 | `GET`/`POST` | `/api/v1/runs/{id}`, `/api/v1/runs/{id}/cancel`, `/api/v1/runs/{id}/citations/{cid}/source-ref` | Poll, cooperative cancel, fresh source ref for a stored citation |
 

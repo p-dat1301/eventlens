@@ -1,6 +1,9 @@
-"""PostgreSQL sessions, conversations, runs and citations (``rag_0004``).
+"""PostgreSQL sessions, conversations, runs and citations (``rag_0004``/``0005``).
 
-Owner-facing statements always match ``owner_id``. ``submit`` locks the
+Owner-facing statements always match ``owner_id``. A keyed ``create`` claims
+``(owner_id, Idempotency-Key)`` in ``rag_conversation_creations`` in the same
+transaction as the conversation, so duplicates replay instead of creating a
+second conversation. ``submit`` locks the
 conversation row, so concurrent submits serialize: an equal Idempotency-Key
 replays, a different body with the same key is a conflict, and a second
 active run is refused (also enforced by a partial unique index). Run
@@ -19,8 +22,14 @@ from uuid import UUID, uuid4
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import Connection, Engine
 
-from backend.rag.application.ports.conversations import NewRun, SubmitResult
+from backend.rag.application.ports.conversations import (
+    CreateResult,
+    CreationKey,
+    NewRun,
+    SubmitResult,
+)
 from backend.rag.domain.conversation import (
+    HISTORY_SCAN_LIMIT,
     Conversation,
     ConversationNotFoundError,
     ConversationStorageError,
@@ -85,6 +94,19 @@ RETURNING r.run_id
 CITATION_COLUMNS: LiteralString = """citation_id, ordinal, claim_id, article_id,
     content_hash, span_id, start_offset, end_offset, excerpt, span_fingerprint,
     source_title, source_name, source_domain, source_url, source_published_at"""
+# Read side only (``c`` = rag_run_citations): the lead image of the cited
+# revision's latest upstream version (same rule as catalog cards), never an
+# image of another revision of the article.
+CITATION_SELECT: LiteralString = (
+    CITATION_COLUMNS
+    + """,
+    (SELECT img.lead_image_url
+     FROM (SELECT v.article_version_id FROM rag_source_versions v
+           WHERE v.article_id = c.article_id AND v.content_hash = c.content_hash
+           ORDER BY v.recorded_at DESC, v.article_version_id LIMIT 1) latest
+     LEFT JOIN rag_source_version_images img
+       ON img.article_version_id = latest.article_version_id) AS lead_image_url"""
+)
 
 _CONVERSATION = TypeAdapter(
     tuple[UUID, UUID, str | None, dict[str, object], str, datetime, datetime]
@@ -129,6 +151,7 @@ _CITATION = TypeAdapter(
         str,
         str,
         datetime | None,
+        str | None,
     ]
 )
 _MESSAGE = TypeAdapter(tuple[UUID, UUID, str, int, str, datetime])
@@ -263,25 +286,89 @@ GET_RUN_SQL: LiteralString = (
 )
 CITATIONS_SQL: LiteralString = (
     "SELECT "
-    + CITATION_COLUMNS
-    + " FROM rag_run_citations WHERE run_id = %(run)s::uuid ORDER BY ordinal"
+    + CITATION_SELECT
+    + " FROM rag_run_citations c WHERE c.run_id = %(run)s::uuid ORDER BY c.ordinal"
 )
+
+
+REPLAY_SQL: LiteralString = (
+    "SELECT k.request_sha256, c.deleted_at IS NOT NULL, "
+    + ", ".join(f"c.{column.strip()}" for column in CONVERSATION_COLUMNS.split(","))
+    + """ FROM rag_conversation_creations k
+    JOIN rag_conversations c
+      ON c.conversation_id = k.conversation_id AND c.owner_id = k.owner_id
+    WHERE k.owner_id = %(owner)s::uuid AND k.idempotency_key = %(key)s"""
+)
+_REPLAY = TypeAdapter(tuple[str, bool])
+
+
+def _replay(
+    connection: Connection, owner_id: UUID, key: CreationKey
+) -> Conversation | None:
+    """Conversation created earlier with ``key`` by this owner (rag_0005)."""
+    row = first(
+        execute(connection, REPLAY_SQL, {"owner": owner_id, "key": key.idempotency_key})
+    )
+    if row is None:
+        return None
+    values: tuple[object, ...] = tuple(row)
+    sha, deleted = _REPLAY.validate_python(values[:2])
+    if sha != key.request_sha256:
+        raise IdempotencyConflictError
+    if deleted:
+        # The intent was fulfilled and later deleted: never recreate it.
+        reason = "idempotency_key_conversation_deleted"
+        raise ConversationNotFoundError(reason)
+    return _conversation(values[2:])
 
 
 class PostgresConversations(_Storage):
     """``ConversationStore`` over the RAG schema."""
 
-    def create(
+    def replay_creation(self, owner_id: UUID, key: CreationKey) -> Conversation | None:
+        """Read-only replay lookup (see ``create`` for the race-safe path)."""
+        return self._tx(lambda c: _replay(c, owner_id, key), read_only=True)
+
+    def create(  # noqa: PLR0913, PLR0917 - mirrors the port
         self,
         owner_id: UUID,
         conversation_id: UUID,
         title: str | None,
         scope: dict[str, object],
         scope_sha256: str,
-    ) -> Conversation:
-        """Insert one conversation."""
+        key: CreationKey | None = None,
+    ) -> CreateResult:
+        """Insert one conversation; a keyed create claims the key first.
 
-        def work(connection: Connection) -> Conversation:
+        The key row is inserted first (``ON CONFLICT DO NOTHING``): a
+        concurrent duplicate blocks on the primary key until the first
+        transaction ends, then replays its conversation in this transaction.
+        The foreign key to the conversation is deferred to commit.
+        """
+
+        def work(connection: Connection) -> CreateResult:
+            if key is not None:
+                claimed = first(
+                    execute(
+                        connection,
+                        """INSERT INTO rag_conversation_creations (owner_id,
+                            idempotency_key, request_sha256, conversation_id)
+                        VALUES (%(owner)s::uuid, %(key)s, %(sha)s, %(id)s::uuid)
+                        ON CONFLICT (owner_id, idempotency_key) DO NOTHING
+                        RETURNING 1""",
+                        {
+                            "owner": owner_id,
+                            "key": key.idempotency_key,
+                            "sha": key.request_sha256,
+                            "id": conversation_id,
+                        },
+                    )
+                )
+                if claimed is None:
+                    existing = _replay(connection, owner_id, key)
+                    if existing is None:  # pragma: no cover - key row implies a row
+                        raise ConversationStorageError
+                    return CreateResult(existing, created=False)
             row = first(
                 execute(
                     connection,
@@ -300,7 +387,7 @@ class PostgresConversations(_Storage):
                     },
                 )
             )
-            return _conversation(row)
+            return CreateResult(_conversation(row), created=True)
 
         return self._tx(work)
 
@@ -550,7 +637,7 @@ class PostgresConversations(_Storage):
                 execute(
                     connection,
                     "SELECT "
-                    + CITATION_COLUMNS
+                    + CITATION_SELECT
                     + """ FROM rag_run_citations c WHERE c.citation_id =
                     %(citation)s::uuid AND c.run_id = %(run)s::uuid AND EXISTS (
                         SELECT 1 FROM rag_query_runs r
@@ -639,8 +726,12 @@ class PostgresConversations(_Storage):
                         """SELECT message_id, content FROM rag_messages
                         WHERE conversation_id = %(id)s::uuid AND role = 'user'
                           AND sequence < %(seq)s
-                        ORDER BY sequence DESC LIMIT 3""",
-                        {"id": conversation_id, "seq": sequence},
+                        ORDER BY sequence DESC LIMIT %(limit)s""",
+                        {
+                            "id": conversation_id,
+                            "seq": sequence,
+                            "limit": HISTORY_SCAN_LIMIT,
+                        },
                     )
                 )
             )
@@ -733,7 +824,9 @@ class PostgresConversations(_Storage):
                     "outcome": done.outcome.value,
                     "abstention": done.abstention_reason,
                     "answer": json.dumps(done.answer, default=str),
-                    "scope": json.dumps(done.effective_scope, default=str),
+                    "scope": None
+                    if done.effective_scope is None
+                    else json.dumps(done.effective_scope, default=str),
                     "as_of": done.as_of,
                     "versions": json.dumps(done.source_versions),
                     "usage": json.dumps(done.usage, default=str),

@@ -61,6 +61,63 @@
         "title": "AnswerOut",
         "type": "object"
       },
+      "ApiErrorDetail": {
+        "additionalProperties": false,
+        "description": "Stable code, optional enum reason, request correlation id.",
+        "properties": {
+          "code": {
+            "title": "Code",
+            "type": "string"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          },
+          "request_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Request Id"
+          }
+        },
+        "required": [
+          "code"
+        ],
+        "title": "ApiErrorDetail",
+        "type": "object"
+      },
+      "ApiErrorV1": {
+        "additionalProperties": false,
+        "description": "Error envelope of every ``/api/v1`` and ``/internal/v1`` route.",
+        "properties": {
+          "error": {
+            "$ref": "#/components/schemas/ApiErrorDetail"
+          },
+          "schema_version": {
+            "const": "api_error.v1",
+            "title": "Schema Version",
+            "type": "string"
+          }
+        },
+        "required": [
+          "schema_version",
+          "error"
+        ],
+        "title": "ApiErrorV1",
+        "type": "object"
+      },
       "ArticleCardV1": {
         "additionalProperties": false,
         "description": "One current article (never a chunk); no full text.",
@@ -74,6 +131,17 @@
             "pattern": "^sha256:[0-9a-f]{64}$",
             "title": "Article Version Id",
             "type": "string"
+          },
+          "lead_image_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lead Image Url"
           },
           "locations": {
             "items": {
@@ -734,16 +802,24 @@
             "default": [],
             "items": {
               "enum": [
-                "business",
-                "technology",
                 "politics",
                 "economy",
+                "business",
+                "finance",
+                "technology",
                 "public_safety",
-                "weather",
+                "law",
                 "transportation",
                 "health",
-                "energy",
                 "environment",
+                "energy",
+                "weather",
+                "sports",
+                "culture",
+                "entertainment",
+                "education",
+                "travel",
+                "real_estate",
                 "other"
               ],
               "type": "string"
@@ -875,6 +951,17 @@
             "format": "uuid",
             "title": "Claim Id",
             "type": "string"
+          },
+          "lead_image_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lead Image Url"
           },
           "source_domain": {
             "title": "Source Domain",
@@ -1296,7 +1383,8 @@
           "provenance": {
             "enum": [
               "enrichment",
-              "manual"
+              "manual",
+              "classifier"
             ],
             "title": "Provenance",
             "type": "string"
@@ -2778,6 +2866,27 @@
       },
       "post": {
         "operationId": "create_conversation_api_v1_conversations_post",
+        "parameters": [
+          {
+            "description": "Optional, printable ASCII (1-200). Scoped to the session\nowner and bound to the canonical scope + title: a retry with the same key and\nbody returns the same conversation with `Idempotent-Replayed: true`.",
+            "in": "header",
+            "name": "Idempotency-Key",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 200,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "description": "Optional, printable ASCII (1-200). Scoped to the session\nowner and bound to the canonical scope + title: a retry with the same key and\nbody returns the same conversation with `Idempotent-Replayed: true`.",
+              "title": "Idempotency-Key"
+            }
+          }
+        ],
         "requestBody": {
           "content": {
             "application/json": {
@@ -2799,6 +2908,46 @@
             },
             "description": "Successful Response"
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorV1"
+                }
+              }
+            },
+            "description": "`invalid_request`: body/query/header failed validation. `invalid_scope` (reason: e.g. `scope_stale`,\n`scope_article_unavailable`, `title_too_long`,\n`invalid_idempotency_key`)."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorV1"
+                }
+              }
+            },
+            "description": "`unauthenticated`: no valid session (the client creates one and retries once)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorV1"
+                }
+              }
+            },
+            "description": "`conversation_not_found` (reason\n`idempotency_key_conversation_deleted`): the key already created a\nconversation that was deleted since; use a new key for a new\nintent."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorV1"
+                }
+              }
+            },
+            "description": "`idempotency_key_reused`: this key was used with another body."
+          },
           "422": {
             "content": {
               "application/json": {
@@ -2808,6 +2957,16 @@
               }
             },
             "description": "Validation Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorV1"
+                }
+              }
+            },
+            "description": "`conversation_storage_unavailable` / `retrieval_unavailable`: storage down."
           }
         },
         "summary": "Create Conversation"
@@ -2832,6 +2991,26 @@
           "204": {
             "description": "Successful Response"
           },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorV1"
+                }
+              }
+            },
+            "description": "`unauthenticated`: no valid session (the client creates one and retries once)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorV1"
+                }
+              }
+            },
+            "description": "`conversation_not_found` (already deleted or not owned)."
+          },
           "422": {
             "content": {
               "application/json": {
@@ -2841,6 +3020,16 @@
               }
             },
             "description": "Validation Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorV1"
+                }
+              }
+            },
+            "description": "`conversation_storage_unavailable` / `retrieval_unavailable`: storage down."
           }
         },
         "summary": "Delete Conversation"
@@ -2895,6 +3084,36 @@
             },
             "description": "Successful Response"
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorV1"
+                }
+              }
+            },
+            "description": "`invalid_request`: body/query/header failed validation. `invalid_scope` (reason `invalid_limit`)."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorV1"
+                }
+              }
+            },
+            "description": "`unauthenticated`: no valid session (the client creates one and retries once)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorV1"
+                }
+              }
+            },
+            "description": "`conversation_not_found`: unknown, deleted, or owned by another\nsession (indistinguishable)."
+          },
           "422": {
             "content": {
               "application/json": {
@@ -2904,6 +3123,16 @@
               }
             },
             "description": "Validation Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorV1"
+                }
+              }
+            },
+            "description": "`conversation_storage_unavailable` / `retrieval_unavailable`: storage down."
           }
         },
         "summary": "Messages"
@@ -2962,6 +3191,46 @@
             },
             "description": "Successful Response"
           },
+          "400": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorV1"
+                }
+              }
+            },
+            "description": "`invalid_request`: body/query/header failed validation. `invalid_question`; `invalid_scope` (reason\n`invalid_idempotency_key`)."
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorV1"
+                }
+              }
+            },
+            "description": "`unauthenticated`: no valid session (the client creates one and retries once)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorV1"
+                }
+              }
+            },
+            "description": "`conversation_not_found`."
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorV1"
+                }
+              }
+            },
+            "description": "`run_in_progress`: another run is queued/running;\n`idempotency_key_reused`: same key, different question."
+          },
           "422": {
             "content": {
               "application/json": {
@@ -2971,6 +3240,16 @@
               }
             },
             "description": "Validation Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorV1"
+                }
+              }
+            },
+            "description": "`model_unavailable` (reason `provider_not_configured`); `conversation_storage_unavailable` / `retrieval_unavailable`: storage down."
           }
         },
         "summary": "Submit Run"
@@ -3002,6 +3281,26 @@
             },
             "description": "Successful Response"
           },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorV1"
+                }
+              }
+            },
+            "description": "`unauthenticated`: no valid session (the client creates one and retries once)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorV1"
+                }
+              }
+            },
+            "description": "`run_not_found`: unknown, or not owned by this session (also after\nthe conversation was deleted or the session replaced)."
+          },
           "422": {
             "content": {
               "application/json": {
@@ -3011,6 +3310,16 @@
               }
             },
             "description": "Validation Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorV1"
+                }
+              }
+            },
+            "description": "`conversation_storage_unavailable` / `retrieval_unavailable`: storage down."
           }
         },
         "summary": "Get Run"
@@ -3042,6 +3351,26 @@
             },
             "description": "Successful Response"
           },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorV1"
+                }
+              }
+            },
+            "description": "`unauthenticated`: no valid session (the client creates one and retries once)."
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorV1"
+                }
+              }
+            },
+            "description": "`run_not_found`."
+          },
           "422": {
             "content": {
               "application/json": {
@@ -3051,6 +3380,16 @@
               }
             },
             "description": "Validation Error"
+          },
+          "503": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiErrorV1"
+                }
+              }
+            },
+            "description": "`conversation_storage_unavailable` / `retrieval_unavailable`: storage down."
           }
         },
         "summary": "Cancel Run"

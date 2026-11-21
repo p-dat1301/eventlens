@@ -45,6 +45,9 @@ class BriefingInvocation:
     ledger: TokenLedger
     lease: AdmissionLease
     scope: ArticleRestriction | None = None
+    # Server-built answer target when it differs from the retrieval text
+    # (conversation follow-ups); ``None``: synthesis answers ``query.query``.
+    answer_question: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -456,7 +456,7 @@ def test_validation_failure_is_failed_without_retry_and_lexical_survives(
     url: str,
 ) -> None:
     job = ingest(url)
-    bad = grounded_draft(CONTENT).model_copy(update={"topics": ("sports",)})
+    bad = grounded_draft(CONTENT).model_copy(update={"topics": ("astrology",)})
     (outcome,) = build(url, ScriptedArticleEnricher([bad]))[0].run(5).outcomes
     assert (outcome.kind, outcome.failure_code) == (
         OutcomeKind.FAILED,

@@ -50,9 +50,28 @@ from backend.rag.domain.conversation import (
 )
 from backend.rag.domain.retrieval import RetrievalStorageError
 from backend.rag.presentation.api_errors import ApiError
+from backend.shared.contracts.catalog import ApiErrorV1
 
 COOKIE_NAME: Final = "eventlens_session"
 API: Final = "/api/v1"
+
+
+def _errors(**described: str) -> dict[int | str, dict[str, object]]:
+    """OpenAPI error responses (``api_error.v1``); keys are ``e<status>``."""
+    return {
+        int(status[1:]): {"model": ApiErrorV1, "description": text}
+        for status, text in described.items()
+    }
+
+
+_SESSION = (
+    "`unauthenticated`: no valid session (the client creates one and retries once)."
+)
+_STORAGE = "`conversation_storage_unavailable` / `retrieval_unavailable`: storage down."
+_BAD = "`invalid_request`: body/query/header failed validation."
+_CREATE_KEY = """Optional, printable ASCII (1-200). Scoped to the session
+owner and bound to the canonical scope + title: a retry with the same key and
+body returns the same conversation with `Idempotent-Replayed: true`."""
 
 
 class _Strict(BaseModel):
@@ -197,6 +216,7 @@ class CitationOut(_Strict):
     source_url: str
     source_published_at: datetime | None
     source_ref_url: str
+    lead_image_url: str | None = None
 
 
 class ClaimOut(_Strict):
@@ -293,6 +313,7 @@ def _citation_out(run_id: UUID, c: StoredCitation) -> CitationOut:
         source_url=c.source_url,
         source_published_at=_utc(c.source_published_at),
         source_ref_url=f"{API}/runs/{run_id}/citations/{c.citation_id}/source-ref",
+        lead_image_url=c.lead_image_url,
     )
 
 
@@ -447,15 +468,43 @@ def build_conversation_router(services: ChatServices) -> APIRouter:  # noqa: C90
             await call_mapped(lambda: store.revoke(token))
         response.delete_cookie(COOKIE_NAME, path="/")
 
-    @router.post("/conversations", status_code=201)
+    @router.post(
+        "/conversations",
+        status_code=201,
+        responses=_errors(
+            e400=f"""{_BAD} `invalid_scope` (reason: e.g. `scope_stale`,
+`scope_article_unavailable`, `title_too_long`,
+`invalid_idempotency_key`).""",
+            e401=_SESSION,
+            e404="""`conversation_not_found` (reason
+`idempotency_key_conversation_deleted`): the key already created a
+conversation that was deleted since; use a new key for a new
+intent.""",
+            e409="`idempotency_key_reused`: this key was used with another body.",
+            e503=_STORAGE,
+        ),
+    )
     async def create_conversation(
         body: CreateConversationIn,
         owner: Annotated[SessionPrincipal, Depends(principal)],
+        response: Response,
+        idempotency_key: Annotated[
+            str | None,
+            Header(
+                alias="Idempotency-Key",
+                max_length=200,
+                description=_CREATE_KEY,
+            ),
+        ] = None,
     ) -> ConversationOut:
         use_case = chat()
         scope = await call_mapped(lambda: scope_of(body.scope))
-        created = await call_mapped(lambda: use_case.create(owner, scope, body.title))
-        return conversation_out(created)
+        result = await call_mapped(
+            lambda: use_case.create(owner, scope, body.title, idempotency_key)
+        )
+        if not result.created:
+            response.headers["Idempotent-Replayed"] = "true"
+        return conversation_out(result.conversation)
 
     @router.get("/conversations")
     async def list_conversations(
@@ -473,7 +522,16 @@ def build_conversation_router(services: ChatServices) -> APIRouter:  # noqa: C90
             next_cursor=page.next_cursor,
         )
 
-    @router.get("/conversations/{conversation_id}/messages")
+    @router.get(
+        "/conversations/{conversation_id}/messages",
+        responses=_errors(
+            e400=f"{_BAD} `invalid_scope` (reason `invalid_limit`).",
+            e401=_SESSION,
+            e404="""`conversation_not_found`: unknown, deleted, or owned by another
+session (indistinguishable).""",
+            e503=_STORAGE,
+        ),
+    )
     async def messages(
         conversation_id: Annotated[UUID, Path()],
         owner: Annotated[SessionPrincipal, Depends(principal)],
@@ -491,7 +549,19 @@ def build_conversation_router(services: ChatServices) -> APIRouter:  # noqa: C90
             next_after_sequence=items[-1].sequence if len(items) == limit else None,
         )
 
-    @router.post("/conversations/{conversation_id}/runs", status_code=202)
+    @router.post(
+        "/conversations/{conversation_id}/runs",
+        status_code=202,
+        responses=_errors(
+            e400=f"""{_BAD} `invalid_question`; `invalid_scope` (reason
+`invalid_idempotency_key`).""",
+            e401=_SESSION,
+            e404="`conversation_not_found`.",
+            e409="""`run_in_progress`: another run is queued/running;
+`idempotency_key_reused`: same key, different question.""",
+            e503=f"`model_unavailable` (reason `provider_not_configured`); {_STORAGE}",
+        ),
+    )
     async def submit_run(
         conversation_id: Annotated[UUID, Path()],
         body: SubmitRunIn,
@@ -521,7 +591,15 @@ def build_conversation_router(services: ChatServices) -> APIRouter:  # noqa: C90
             replayed=not result.created,
         )
 
-    @router.get("/runs/{run_id}")
+    @router.get(
+        "/runs/{run_id}",
+        responses=_errors(
+            e401=_SESSION,
+            e404="""`run_not_found`: unknown, or not owned by this session (also after
+the conversation was deleted or the session replaced).""",
+            e503=_STORAGE,
+        ),
+    )
     async def get_run(
         run_id: Annotated[UUID, Path()],
         owner: Annotated[SessionPrincipal, Depends(principal)],
@@ -529,7 +607,11 @@ def build_conversation_router(services: ChatServices) -> APIRouter:  # noqa: C90
         use_case = chat()
         return run_out(await call_mapped(lambda: use_case.run(owner, run_id)))
 
-    @router.post("/runs/{run_id}/cancel", status_code=202)
+    @router.post(
+        "/runs/{run_id}/cancel",
+        status_code=202,
+        responses=_errors(e401=_SESSION, e404="`run_not_found`.", e503=_STORAGE),
+    )
     async def cancel_run(
         run_id: Annotated[UUID, Path()],
         owner: Annotated[SessionPrincipal, Depends(principal)],
@@ -537,7 +619,15 @@ def build_conversation_router(services: ChatServices) -> APIRouter:  # noqa: C90
         use_case = chat()
         return run_out(await call_mapped(lambda: use_case.cancel(owner, run_id)))
 
-    @router.delete("/conversations/{conversation_id}", status_code=204)
+    @router.delete(
+        "/conversations/{conversation_id}",
+        status_code=204,
+        responses=_errors(
+            e401=_SESSION,
+            e404="`conversation_not_found` (already deleted or not owned).",
+            e503=_STORAGE,
+        ),
+    )
     async def delete_conversation(
         conversation_id: Annotated[UUID, Path()],
         owner: Annotated[SessionPrincipal, Depends(principal)],

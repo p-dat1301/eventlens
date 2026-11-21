@@ -21,6 +21,16 @@ if TYPE_CHECKING:
     from backend.rag.domain.article_document import ArticleDocument
 
 
+class HandoffExclusionError(ValueError):
+    """The manifest excludes earlier exports, yet the batch repeats articles."""
+
+    code: ClassVar[str] = "handoff_exclusion_violated"
+
+    def __init__(self, articles: int) -> None:
+        """Report only the number of offending articles."""
+        super().__init__(f"{articles} articles belong to an excluded export")
+
+
 class HandoffRejectedError(ValueError):
     """The batch has error-level findings; nothing was written."""
 
@@ -40,6 +50,8 @@ class ImportReceipt:
     revisions_inserted: int
     provenance_inserted: int
     current: int
+    images_declared: int = 0
+    images_inserted: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,6 +75,12 @@ class ImportHandoff:
         if not self.access.allows(caller):
             raise AccessDeniedError(caller.principal_id)
         export_id = report.export_id
+        repeated = self.store.articles_from_exports(
+            report.exclude_export_ids,
+            tuple(record.article_id for record in report.records),
+        )
+        if repeated:
+            raise HandoffExclusionError(len(repeated))
         items: list[tuple[ArticleDocument, SourceProvenance]] = []
         for record in report.records:
             ingested_at = self.clock()
@@ -77,4 +95,8 @@ class ImportHandoff:
             revisions_inserted=sum(o.revision_inserted for o in outcomes),
             provenance_inserted=sum(o.provenance_inserted for o in outcomes),
             current=sum(o.current for o in outcomes),
+            images_declared=sum(
+                provenance.lead_image_url is not None for _, provenance in items
+            ),
+            images_inserted=sum(o.image_inserted for o in outcomes),
         )

@@ -72,6 +72,17 @@
             "title": "Article Version Id",
             "type": "string"
           },
+          "lead_image_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Lead Image Url"
+          },
           "locations": {
             "items": {
               "$ref": "#/components/schemas/LocationLabel"
@@ -626,7 +637,8 @@
           "provenance": {
             "enum": [
               "enrichment",
-              "manual"
+              "manual",
+              "classifier"
             ],
             "title": "Provenance",
             "type": "string"

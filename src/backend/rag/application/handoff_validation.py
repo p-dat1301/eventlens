@@ -20,7 +20,14 @@ from urllib.parse import urlsplit
 from pydantic import TypeAdapter, ValidationError
 
 from backend.rag.domain.article_document import normalized_content_hash
-from backend.rag.domain.handoff import HandoffArticle, HandoffManifest
+from backend.rag.domain.handoff import (
+    ANY_HANDOFF_MANIFEST,
+    AnyHandoffManifest,
+    HandoffArticle,
+    HandoffManifestV2,
+    lead_image_of,
+    record_model,
+)
 
 NEAR_DUPLICATE_SHINGLE = 5
 NEAR_DUPLICATE_JACCARD = 0.5
@@ -28,6 +35,9 @@ NEAR_DUPLICATE_CONTAINMENT = 0.8
 # Shingles shared by more documents than this are boilerplate, not evidence of
 # duplication; skipping them keeps candidate generation near-linear.
 SHINGLE_DOCUMENT_CAP = 20
+# Browsers and CDNs handle far longer URLs; longer ones are almost certainly
+# tracking blobs or data URIs and are refused before they reach the catalog.
+LEAD_IMAGE_URL_MAX = 2048
 
 _WORD = re.compile(r"\w+")
 _HTML_TAG = re.compile(r"</?[A-Za-z][A-Za-z0-9]*(\s[^<>]*)?/?>")
@@ -60,6 +70,7 @@ class HandoffReport:
     """Validation outcome; ``ok`` means no error-level finding."""
 
     export_id: str | None
+    schema_version: str | None
     articles_sha256: str
     articles_bytes: int
     line_count: int
@@ -70,6 +81,7 @@ class HandoffReport:
     counts: dict[str, dict[str, int]] = field(default_factory=dict)
     hash_mapping: dict[str, int] = field(default_factory=dict)
     records: list[HandoffArticle] = field(default_factory=list)
+    exclude_export_ids: tuple[str, ...] = ()
 
     @property
     def ok(self) -> bool:
@@ -82,6 +94,8 @@ class HandoffReport:
             "schema": "handoff-validation-report.v1",
             "ok": self.ok,
             "export_id": self.export_id,
+            "schema_version": self.schema_version,
+            "exclude_export_ids": list(self.exclude_export_ids),
             "articles_sha256": self.articles_sha256,
             "articles_bytes": self.articles_bytes,
             "line_count": self.line_count,
@@ -172,7 +186,7 @@ def near_duplicates(records: list[HandoffArticle]) -> list[NearDuplicate]:
 @dataclass(slots=True)
 class _Checker:
     report: HandoffReport
-    manifest: HandoffManifest | None
+    manifest: AnyHandoffManifest | None
     seen_ids: dict[object, int] = field(default_factory=dict)
     seen_versions: dict[object, int] = field(default_factory=dict)
     seen_urls: dict[object, int] = field(default_factory=dict)
@@ -215,6 +229,7 @@ class _Checker:
         self.times(record, line)
         self.text(record, line)
         self.url(record, line)
+        self.image(record, line)
         if (
             self.manifest is not None
             and self.manifest.selection.current_only
@@ -280,6 +295,15 @@ class _Checker:
         if parts.fragment:
             self.warn("url_fragment", line)
 
+    def image(self, record: HandoffArticle, line: int) -> None:
+        url = lead_image_of(record)
+        if url is None:
+            return
+        if urlsplit(url).scheme != "https":
+            self.error("lead_image_not_https", line)
+        if len(url) > LEAD_IMAGE_URL_MAX:
+            self.error("lead_image_url_too_long", line, str(len(url)))
+
 
 def _bounds(values: list[datetime]) -> tuple[datetime | None, datetime | None]:
     return (min(values), max(values)) if values else (None, None)
@@ -288,7 +312,7 @@ def _bounds(values: list[datetime]) -> tuple[datetime | None, datetime | None]:
 def _compare_manifest(checker: _Checker, records: list[HandoffArticle]) -> None:
     manifest = checker.manifest
     report = checker.report
-    derived = {
+    derived: dict[str, Counter[str]] = {
         "source_counts": Counter(record.source_domain for record in records),
         "language_counts": Counter(record.language for record in records),
         "parse_version_counts": Counter(record.parse_version for record in records),
@@ -301,6 +325,11 @@ def _compare_manifest(checker: _Checker, records: list[HandoffArticle]) -> None:
             for record in records
         ),
     }
+    images = sum(1 for record in records if lead_image_of(record) is not None)
+    if isinstance(manifest, HandoffManifestV2):
+        derived["lead_image_counts"] = Counter(
+            {"present": images, "missing": len(records) - images}
+        )
     report.counts = {
         name: dict(sorted(counter.items())) for name, counter in derived.items()
     }
@@ -318,6 +347,8 @@ def _compare_manifest(checker: _Checker, records: list[HandoffArticle]) -> None:
     missing = sum(1 for record in records if record.published_at is None)
     if missing != manifest.missing_published_at_count:
         checker.error("manifest_count_mismatch", 0, "missing_published_at_count")
+    if isinstance(manifest, HandoffManifestV2):
+        _compare_v2(checker, manifest, images, len(records) - images)
     published = [r.published_at for r in records if r.published_at is not None]
     fetched = [record.fetched_at for record in records]
     expected = (
@@ -337,17 +368,32 @@ def _compare_manifest(checker: _Checker, records: list[HandoffArticle]) -> None:
             checker.error("manifest_range_mismatch", 0, name)
 
 
+def _compare_v2(
+    checker: _Checker, manifest: HandoffManifestV2, images: int, missing: int
+) -> None:
+    if images != manifest.lead_image_url_count:
+        checker.error("manifest_count_mismatch", 0, "lead_image_url_count")
+    if missing != manifest.missing_lead_image_url_count:
+        checker.error("manifest_count_mismatch", 0, "missing_lead_image_url_count")
+    if manifest.export_id in manifest.selection.exclude_export_ids:
+        checker.error("export_excludes_itself", 0)
+
+
 def _load_manifest(
     report: HandoffReport, manifest_bytes: bytes | None
-) -> HandoffManifest | None:
+) -> AnyHandoffManifest | None:
     if manifest_bytes is None:
         report.errors.append(Finding("manifest_missing", 0, ""))
         return None
     try:
-        return HandoffManifest.model_validate_json(manifest_bytes)
+        manifest = ANY_HANDOFF_MANIFEST.validate_json(manifest_bytes)
     except ValidationError as error:
         report.errors.append(Finding("manifest_schema", 0, _validation_codes(error)))
         return None
+    report.schema_version = manifest.schema_version
+    if isinstance(manifest, HandoffManifestV2):
+        report.exclude_export_ids = manifest.selection.exclude_export_ids
+    return manifest
 
 
 def _check_file(checker: _Checker, articles: bytes, line_count: int) -> None:
@@ -384,7 +430,7 @@ def _parse_line(checker: _Checker, raw: bytes, number: int) -> HandoffArticle | 
         checker.error("not_an_object", number)
         return None
     try:
-        return HandoffArticle.model_validate_json(text)
+        return record_model(checker.manifest).model_validate_json(text)
     except ValidationError as error:
         checker.error("schema", number, _validation_codes(error))
         return None
@@ -397,6 +443,7 @@ def validate_handoff(articles: bytes, manifest_bytes: bytes | None) -> HandoffRe
         _ = lines.pop()
     report = HandoffReport(
         export_id=None,
+        schema_version=None,
         articles_sha256=sha256(articles).hexdigest(),
         articles_bytes=len(articles),
         line_count=len(lines),

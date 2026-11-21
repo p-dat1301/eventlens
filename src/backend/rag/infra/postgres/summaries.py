@@ -1,4 +1,4 @@
-"""PostgreSQL ``SummaryRepository`` (revision ``rag_0004``).
+"""PostgreSQL ``SummaryRepository`` (revisions ``rag_0004``/``rag_0005``).
 
 ``publish`` is one transaction: lock the job under its claim fence, lock the
 current-revision row ``FOR SHARE``, then either insert the summary and mark
@@ -43,10 +43,12 @@ WHERE article_id = %(id)s::uuid AND content_hash = %(hash)s
 INSERT_SQL: LiteralString = """
 INSERT INTO rag_article_summaries (summary_id, article_id, content_hash, job_id,
     claim_generation, summary_policy_id, model_id, model_version, prompt_version,
-    schema_version, summary_text, key_points, input_chars, usage)
+    schema_version, summary_text, key_points, input_chars, usage, usage_status,
+    reported_model, model_match)
 VALUES (%(summary)s::uuid, %(id)s::uuid, %(hash)s, %(job)s::uuid, %(gen)s,
     %(policy)s, %(model_id)s, %(model_version)s, %(prompt)s, %(schema)s,
-    %(text)s, %(points)s::jsonb, %(chars)s, %(usage)s::jsonb)
+    %(text)s, %(points)s::jsonb, %(chars)s, %(usage)s::jsonb, %(usage_status)s,
+    %(reported_model)s, %(model_match)s)
 ON CONFLICT (article_id, content_hash, model_id, model_version, prompt_version,
              schema_version) DO NOTHING
 """
@@ -130,7 +132,17 @@ class PostgresSummaries:
                     "text": result.text,
                     "points": json.dumps(key_points_json(result.key_points)),
                     "chars": result.input_chars,
-                    "usage": None if result.usage is None else json.dumps(result.usage),
+                    "usage": None
+                    if result.usage is None
+                    else json.dumps(
+                        {
+                            "input_tokens": result.usage.input_tokens,
+                            "output_tokens": result.usage.output_tokens,
+                        }
+                    ),
+                    "usage_status": result.usage_status.value,
+                    "reported_model": result.reported_model,
+                    "model_match": result.model_match.value,
                 },
             )
             _ = fenced_update(connection, fence, "status = 'DONE'")

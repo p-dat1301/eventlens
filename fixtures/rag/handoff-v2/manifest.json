@@ -1,0 +1,38 @@
+{
+  "schema_version": "eventlens-rag-handoff-v2",
+  "export_id": "example-handoff-v2",
+  "exported_at": "2026-10-20T09:00:00Z",
+  "articles_object": "articles.jsonl",
+  "articles_sha256": "94bf07f79a52b29022c51e1f6d27d82d5c5b3b55941d4d47d2ebd2304501b475",
+  "articles_bytes": 1650,
+  "record_count": 2,
+  "language_counts": {
+    "vi": 2
+  },
+  "source_counts": {
+    "example.org": 2
+  },
+  "parse_version_counts": {
+    "example-parser-v1": 2
+  },
+  "quality_status_counts": {
+    "passed": 2
+  },
+  "missing_published_at_count": 1,
+  "published_at_min": "2026-10-20T08:00:00Z",
+  "published_at_max": "2026-10-20T08:00:00Z",
+  "fetched_at_min": "2026-10-20T08:05:00Z",
+  "fetched_at_max": "2026-10-20T08:05:00Z",
+  "lead_image_url_count": 1,
+  "missing_lead_image_url_count": 1,
+  "selection": {
+    "current_only": true,
+    "quality_status": [
+      "passed"
+    ],
+    "sampling": "synthetic",
+    "seed": "example-handoff-v2",
+    "exclude_export_ids": [],
+    "excluded_article_count": 0
+  }
+}

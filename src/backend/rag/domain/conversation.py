@@ -17,10 +17,12 @@ history, never evidence. Ownership is the server-side session owner.
 
 import hashlib
 import json
+import re
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
-from typing import ClassVar, Final, cast
+from typing import ClassVar, Final, Literal, cast
 from uuid import UUID
 
 from backend.rag.domain.catalog import CatalogFilters, catalog_filters
@@ -30,8 +32,10 @@ MAX_FILTERED_SCOPE: Final = 5_000
 MAX_QUESTION_CHARS: Final = 2_000
 MAX_TITLE_CHARS: Final = 200
 MAX_IDEMPOTENCY_KEY: Final = 200
-HISTORY_POLICY_ID: Final = "previous-question-concat.v1"
-FOLLOW_UP_MAX_WORDS: Final = 12
+HISTORY_POLICY_ID: Final = "follow-up-signal.v3"
+HISTORY_SCAN_LIMIT: Final = 12
+SOCIAL_REPLY_VERSION: Final = "social-reply.v1"
+PRIVACY_REPLY_VERSION: Final = "privacy-reply.v1"
 
 
 class ScopeType(StrEnum):
@@ -214,17 +218,182 @@ def validate_question(question: str) -> str:
     return text
 
 
-def retrieval_query(question: str, previous_questions: tuple[str, ...]) -> str:
-    """History policy ``previous-question-concat.v1``.
+# A standalone question or a reset starts a new topic. Follow-ups can use a
+# short chain of earlier questions from that topic.
 
-    A short follow-up ("còn ở Hà Nội thì sao?") is retrieved together with the
-    previous *question* of the conversation. Earlier answers are never used:
-    they are not evidence.
+FollowUpDecision = Literal["standalone", "follow_up", "reset"]
+
+
+def _alternatives(*patterns: str) -> re.Pattern[str]:
+    return re.compile("|".join(patterns), re.IGNORECASE)
+
+
+_SOCIAL_PUNCT: Final = re.compile(r"[\s.,!?…:;]+")
+_GREETING_TARGET: Final = (
+    r"(?:bạn|em|anh|chị|bot|eventlens|mọi người|buổi sáng|buổi tối)"
+)
+_GREETING: Final = _alternatives(
+    rf"(?:xin |em |mình |tôi )?chào(?: {_GREETING_TARGET})?(?: ạ)?",
+    r"xin chao|chao ban|hi|hello|hey",
+)
+_THANKS_WORDS: Final = r"(?:cảm ơn|cám ơn|cam on|thanks|thank you)"
+_THANKS: Final = re.compile(
+    rf"{_THANKS_WORDS}(?: bạn)?(?: (?:rất )?nhiều)?(?: (?:nhé|ạ))?"
+)
+
+
+def social_reply(question: str) -> str | None:
+    """Reply to a whole greeting or thanks without searching news."""
+    text = unicodedata.normalize("NFC", question).casefold()
+    text = _SOCIAL_PUNCT.sub(" ", text).strip()
+    if _GREETING.fullmatch(text):
+        return "Xin chào! Bạn muốn tìm hiểu tin tức hay sự kiện nào?"
+    if _THANKS.fullmatch(text):
+        return "Rất vui được giúp bạn! Bạn cứ hỏi tiếp nhé."
+    return None
+
+
+_PERSONAL_DETAILS: Final = _alternatives(
+    r"\b(?:chi tiết|thông tin) riêng tư\b",
+    r"\bđịa chỉ (?:nhà|nơi ở)\b",
+    r"\bsố (?:định danh|tài khoản) cá nhân\b",
+    r"\bsố điện thoại (?:riêng|cá nhân)\b",
+    r"\b(?:private home address|private phone number)\b",
+)
+
+
+def privacy_reply(question: str) -> str | None:
+    """Handle explicit requests for private details before fetching evidence."""
+    text = " ".join(unicodedata.normalize("NFC", question).split())
+    if _PERSONAL_DETAILS.search(text) is None:
+        return None
+    return (
+        "Mình không thể cung cấp thông tin cá nhân riêng tư. "
+        "Bạn có thể hỏi về diễn biến được đưa tin hoặc kênh liên hệ công khai."
+    )
+
+
+_RESET: Final = _alternatives(
+    r"^\s*(?:bỏ\s+qua|bỏ|quên)\s+câu(?:\s+hỏi)?\s+trước",
+    r"^\s*(?:câu\s+hỏi\s+mới|hỏi\s+khác|chuyển\s+chủ\s+đề)",
+    r"^\s*(?:new\s+question|ignore\s+the\s+previous\s+question)",
+)
+_RESET_TAIL: Final = re.compile(r"^[\s,:;.\-\u2013\u2014]+")
+_REFERENT: Final = (
+    r"(?:vụ|việc|chuyện|sự\s+việc|sự\s+kiện|vấn\s+đề|điều|thông\s+tin|tin|người)"
+)
+_FOLLOW_UP: Final = (
+    # "còn …", "thế còn …", "vậy còn …", "và còn …"
+    _alternatives(r"^(?:(?:và|thế|vậy)\s+(?:thì\s+)?)?còn\b"),
+    # "… thì sao?", "… thì thế nào?", "… thì ra sao?"
+    _alternatives(r"\bthì\s+(?:sao|thế\s+nào|ra\s+sao)\s*[?.!…]*\s*$"),
+    # anaphora: "vụ này", "điều đó", "sự việc trên", "kể trên", "ở đó", …
+    _alternatives(
+        rf"\b{_REFERENT}\s+(?:này|đó|ấy|kia|trên)\b",
+        r"\b(?:kể|nói|nêu)\s+trên\b",
+        r"\bvừa\s+(?:rồi|nêu|hỏi|nói)\b",
+        r"\b(?:ở|lúc|khi|nơi)\s+đó\b",
+    ),
+    # "chi tiết hơn …", "cụ thể hơn …", "nói thêm …"
+    _alternatives(r"^(?:chi\s+tiết|cụ\s+thể)\s+hơn\b", r"^nói\s+thêm\b"),
+    _alternatives(r"^(?:khi nào|ở đâu|ai vậy|vì sao|bao nhiêu)\s*[?.!…]*$"),
+    # English: "what about …", "how about …", "and …"
+    _alternatives(r"^(?:and\s+)?(?:what|how)\s+about\b", r"^and\s"),
+)
+_CONTEXT_PREVIOUS_CHARS: Final = MAX_QUESTION_CHARS - 200
+_CONTEXT_MAX_QUESTIONS: Final = 3
+
+
+@dataclass(frozen=True, slots=True)
+class QuestionContext:
+    """Current question, the text retrieval searches, and the history used.
+
+    ``question`` is the answer target. ``retrieval_query`` is what retrieval
+    searches (bounded by ``MAX_QUESTION_CHARS``). ``history`` holds the
+    previous questions used, oldest first. Their indexes refer to the input
+    history and identify the same messages even when greetings are skipped.
     """
-    if not previous_questions or len(question.split()) > FOLLOW_UP_MAX_WORDS:
-        return question
-    combined = f"{previous_questions[-1]}\n{question}"
-    return combined[-MAX_QUESTION_CHARS:]
+
+    question: str
+    retrieval_query: str
+    history: tuple[str, ...]
+    decision: FollowUpDecision
+    history_indexes: tuple[int, ...] = ()
+
+    @property
+    def synthesis_question(self) -> str:
+        """Model-facing question: the current one first, history labelled."""
+        if not self.history:
+            return self.question
+        previous = "\n".join(self.history)[:_CONTEXT_PREVIOUS_CHARS]
+        label = (
+            "Ngữ cảnh: các câu hỏi trước trong cùng hội thoại, chỉ để hiểu câu hỏi "
+            "trên, không phải nguồn"
+        )
+        return f"{self.question}\n\n({label}: {previous})"
+
+    def audit(self) -> dict[str, object]:
+        """Stored with the run (no question text)."""
+        return {
+            "policy_id": HISTORY_POLICY_ID,
+            "decision": self.decision,
+            "history_questions": len(self.history),
+        }
+
+
+def _is_follow_up(question: str) -> bool:
+    text = unicodedata.normalize("NFC", question).strip()
+    return any(pattern.search(text) for pattern in _FOLLOW_UP)
+
+
+def _topic_history(
+    previous_questions: tuple[str, ...],
+) -> tuple[tuple[str, ...], tuple[int, ...]]:
+    history: list[str] = []
+    indexes: list[int] = []
+    for index in reversed(range(len(previous_questions))):
+        text = previous_questions[index]
+        if social_reply(text) is not None:
+            continue
+        reset = _RESET.match(text)
+        if reset is not None:
+            text = _RESET_TAIL.sub("", text[reset.end() :]).strip()
+            if not text:
+                break
+        history.append(text)
+        indexes.append(index)
+        if reset is not None or not _is_follow_up(text):
+            break
+    if len(history) > _CONTEXT_MAX_QUESTIONS:
+        recent = _CONTEXT_MAX_QUESTIONS - 1
+        history = [*history[:recent], history[-1]]
+        indexes = [*indexes[:recent], indexes[-1]]
+    return tuple(reversed(history)), tuple(reversed(indexes))
+
+
+def contextualize(
+    question: str, previous_questions: tuple[str, ...]
+) -> QuestionContext:
+    """Build the retrieval query and keep the current question as the target."""
+    text = unicodedata.normalize("NFC", question).strip()
+    reset = _RESET.match(text)
+    if reset is not None:
+        cleaned = _RESET_TAIL.sub("", text[reset.end() :]).strip()
+        return QuestionContext(cleaned or text, cleaned or text, (), "reset")
+    if not _is_follow_up(text):
+        return QuestionContext(text, text, (), "standalone")
+    history, indexes = _topic_history(previous_questions)
+    if not history:
+        return QuestionContext(text, text, (), "standalone")
+    combined = "\n".join((*history, text))
+    return QuestionContext(
+        text, combined[-MAX_QUESTION_CHARS:], history, "follow_up", indexes
+    )
+
+
+def retrieval_query(question: str, previous_questions: tuple[str, ...]) -> str:
+    """Retrieval text under the current history policy."""
+    return contextualize(question, previous_questions).retrieval_query
 
 
 @dataclass(frozen=True, slots=True)
@@ -267,6 +436,8 @@ class StoredCitation:
     source_domain: str
     source_url: str
     source_published_at: datetime | None
+    # Publisher lead image of the cited revision (read side; not stored).
+    lead_image_url: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -329,7 +500,7 @@ class RunCompletion:
     answer: dict[str, object]
     assistant_text: str
     citations: tuple[StoredCitation, ...]
-    effective_scope: dict[str, object]
+    effective_scope: dict[str, object] | None
     as_of: datetime
     source_versions: dict[str, str]
     usage: dict[str, object]

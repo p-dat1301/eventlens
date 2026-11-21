@@ -26,7 +26,10 @@ from typing import Final
 from backend.rag.application.concurrency import ProcessConcurrencyLimiter
 from backend.rag.application.ports.access import AccessPolicy
 from backend.rag.application.ports.candidates import CandidateSource
-from backend.rag.application.ports.embeddings import BatchEmbeddingPort
+from backend.rag.application.ports.embeddings import (
+    BatchEmbeddingPort,
+    EmbeddingPort,
+)
 from backend.rag.application.ports.enrichment import ArticleEnricher, TelemetrySink
 from backend.rag.application.ports.reranker import RerankerPort
 from backend.rag.application.ports.retrieval import RetrievalStore
@@ -54,6 +57,10 @@ from backend.rag.application.use_cases.briefing import (
     BriefingUseCase,
 )
 from backend.rag.application.use_cases.catalog import CatalogQueries
+from backend.rag.application.use_cases.classify_topics import (
+    ClassifyTopics,
+    TopicScorer,
+)
 from backend.rag.application.use_cases.conversations import Conversations, Sessions
 from backend.rag.application.use_cases.enrichment import (
     ENRICHMENT_VERSION,
@@ -97,6 +104,8 @@ from backend.rag.domain.synthesis import ChatModelIdentity
 from backend.rag.domain.synthesis_errors import ProviderActivationError
 from backend.rag.infra.access.fixture_access import FixtureAccessPolicy
 from backend.rag.infra.access.trust import NoTrustedIssuers
+from backend.rag.infra.classifiers.artifact import load_artifact
+from backend.rag.infra.classifiers.scorers import load_scorer
 from backend.rag.infra.elasticsearch.client import ElasticsearchClient
 from backend.rag.infra.elasticsearch.indexes import ElasticsearchSearchIndex
 from backend.rag.infra.embeddings.bge_m3 import BgeM3Embeddings
@@ -129,6 +138,9 @@ from backend.rag.infra.postgres.search_platform import (
 )
 from backend.rag.infra.postgres.staging import PostgresStaging
 from backend.rag.infra.postgres.summaries import PostgresSummaries
+from backend.rag.infra.postgres.topic_classifications import (
+    PostgresTopicClassifications,
+)
 from backend.rag.infra.postgres.work_queue import PostgresWorkQueue
 from backend.rag.infra.repositories.memory_source_references import (
     InMemorySourceReferences,
@@ -147,8 +159,10 @@ from backend.rag.infra.retrieval.memory_retrieval import (
 )
 from backend.rag.infra.retrieval.postgres_retrieval import PostgresRetrievalStore
 from backend.rag.infra.search.memory_index import InMemorySearchIndex
+from backend.rag.infra.secrets import SecretFileError
 from backend.rag.infra.telemetry.null import NullBriefingTelemetry
 from backend.rag.infra.telemetry.telemetry import JsonLinesTelemetry
+from backend.rag.live import LiveProvider, activate_live
 from backend.rag.presentation.briefing_http import (
     CallerResolver,
     FixedCallerResolver,
@@ -215,23 +229,41 @@ def compose_briefing(  # noqa: PLR0913 - composition root wiring
     fallback_to_store: bool = True,
     hops: HopPolicy = DEFAULT_HOP_POLICY,
     tuning: RetrievalTuning = BASELINE_TUNING,
+    live: LiveProvider | None = None,
 ) -> BriefingRuntime:
-    """Wire T5 + T6 behind the compiled briefing graph (fixture mode only).
+    """Wire T5 + T6 behind the compiled briefing graph.
+
+    Fixture mode (default) uses the fake embedder, fixture tokenizer and the
+    deterministic synthesizer. ``live`` (an approved ``LiveProvider``) swaps in
+    its activation, live synthesis policy, byte-bound tokenizer, provider
+    query embeddings and identity, and the provider chat model; no fake is
+    used in live mode.
 
     ``candidates`` (a search index) replaces the PostgreSQL branches; the
     PostgreSQL final check always runs. With ``fallback_to_store`` an index
     outage falls back to the PostgreSQL branches instead of failing.
     """
-    counter = FixtureTokenCounter()  # one counter shared by T5 and T6
-    synthesis_policy = bundled_synthesis_policy()
-    activation = fixture_activation(counter)
+    counter: TokenCounter
+    embeddings: EmbeddingPort
+    if live is None:
+        counter = FixtureTokenCounter()  # one counter shared by T5 and T6
+        synthesis_policy = bundled_synthesis_policy()
+        activation = fixture_activation(counter)
+        embeddings, identity = FakeEmbeddings(), EmbeddingIdentity()
+        model = model or DeterministicFakeSynthesizer(fixture_model_identity())
+    else:
+        counter = live.counter
+        synthesis_policy = live.synthesis
+        activation = live.decision
+        embeddings, identity = live.embedder(), live.embedding_identity
+        model = model or live.synthesizer()
     access = access or FixtureAccessPolicy()
     references = references or InMemorySourceReferences()
     services = BriefingServices(
         retriever=RetrieveEvidence(
             store=store,
-            embeddings=FakeEmbeddings(),
-            embedding_identity=EmbeddingIdentity(),
+            embeddings=embeddings,
+            embedding_identity=identity,
             reranker=reranker or IdentityReranker(),
             tokens=counter,
             access=access,
@@ -242,7 +274,7 @@ def compose_briefing(  # noqa: PLR0913 - composition root wiring
             tuning=tuning,
         ),
         synthesizer=SynthesizeAnswer(
-            model=model or DeterministicFakeSynthesizer(fixture_model_identity()),
+            model=model,
             sources=store,
             access=access,
             tokens=counter,
@@ -553,10 +585,38 @@ class EnrichmentRuntime:
         return EnrichmentRunner(self.steps, telemetry)
 
 
+EMBEDDING_PROVIDER_ENV = "EVENTLENS_RAG_EMBEDDING_PROVIDER"
+
+
+class EmbeddingProvider(StrEnum):
+    """Who embeds chunks for the PostgreSQL vector index."""
+
+    FIXTURE = "fixture"  # deterministic fake vectors, fixture identity
+    LIVE = "live"  # approved live activation (text-embedding-3-small)
+
+
+def generation_embeddings(
+    environ: Mapping[str, str],
+) -> tuple[EmbeddingPort, EmbeddingIdentity, LiveProvider | None]:
+    """Indexing embedder + identity; live refuses instead of falling back."""
+    choice = _env_choice(
+        environ, EMBEDDING_PROVIDER_ENV, EmbeddingProvider, EmbeddingProvider.FIXTURE
+    )
+    if choice is EmbeddingProvider.FIXTURE:
+        return FakeEmbeddings(), EmbeddingIdentity(), None
+    live, reason = live_provider_or_reason(environ)
+    if live is None:
+        msg = f"live embeddings refused: {reason}"
+        raise NewsConfigurationError(msg)
+    return live.embedder(), live.embedding_identity, live
+
+
 def build_runtime(
-    database_url: str, provider: Provider = Provider.FAKE
+    database_url: str,
+    provider: Provider = Provider.FAKE,
+    environ: Mapping[str, str] | None = None,
 ) -> EnrichmentRuntime:
-    """Wire PostgreSQL storage, fake embeddings and a local enricher."""
+    """Wire PostgreSQL storage, the selected embeddings and a local enricher."""
     engine = rag_engine(database_url)
     repository = PostgresEnrichmentRepository(engine)
     enricher = _enricher(provider)
@@ -566,8 +626,9 @@ def build_runtime(
         model_version=enricher.model_version,
         prompt_version=enricher.prompt_version,
     )
+    embeddings, embedding_identity, _ = generation_embeddings(environ or {})
     generations = EnsureGeneration(
-        PostgresStaging(engine), FakeEmbeddings(), EmbeddingIdentity()
+        PostgresStaging(engine), embeddings, embedding_identity
     )
     steps = EnrichmentSteps(repository, enricher, generations, policy, utc_now)
     ingest = IngestArticle(repository, FixtureAccessPolicy(), identity, utc_now)
@@ -594,6 +655,7 @@ INTERNAL_TOKEN_ENV = "EVENTLENS_RAG_INTERNAL_SERVICE_TOKEN"  # noqa: S105 - name
 CURSOR_SECRET_ENV = "EVENTLENS_RAG_CURSOR_SECRET"  # noqa: S105 - variable name
 ANSWER_PROVIDER_ENV = "EVENTLENS_RAG_ANSWER_PROVIDER"
 SUMMARY_PROVIDER_ENV = "EVENTLENS_RAG_SUMMARY_PROVIDER"
+SUMMARY_ALIASES_ENV = "EVENTLENS_RAG_SUMMARY_MODEL_ALIASES"
 TRUSTED_ENRICHMENT_ENV = "EVENTLENS_RAG_TRUSTED_ENRICHMENT_MODELS"
 
 
@@ -615,6 +677,7 @@ class SummaryProvider(StrEnum):
     NONE = "none"
     FIXTURE = "fixture"  # explicit demo: extractive, identity fixture-summarizer
     OPENAI_COMPATIBLE = "openai-compatible"
+    LIVE = "live"  # approved live activation (same key/model as chat)
 
 
 def _env_choice[E: StrEnum](
@@ -705,6 +768,13 @@ def _summary_model(environ: Mapping[str, str]) -> ArticleSummaryModelPort | None
             return None
         case SummaryProvider.FIXTURE:
             return FixtureSummarizer()
+        case SummaryProvider.LIVE:
+            try:
+                return activate_live(environ).summarizer()
+            except (ProviderActivationError, SecretFileError) as error:
+                reason = getattr(error, "reason", "activation_refused")
+                msg = f"live summaries refused: {reason}"
+                raise NewsConfigurationError(msg) from None
         case SummaryProvider.OPENAI_COMPATIBLE:
             names = (
                 "EVENTLENS_RAG_SUMMARY_BASE_URL",
@@ -724,6 +794,13 @@ def _summary_model(environ: Mapping[str, str]) -> ArticleSummaryModelPort | None
                 model_version=version,
                 api_key=environ.get("EVENTLENS_RAG_SUMMARY_API_KEY", "").strip()
                 or None,
+                # Exact provider ``model`` names accepted besides the requested
+                # model (e.g. a dated snapshot behind an alias); comma-separated.
+                reported_aliases=frozenset(
+                    item.strip()
+                    for item in environ.get(SUMMARY_ALIASES_ENV, "").split(",")
+                    if item.strip()
+                ),
             )
 
 
@@ -753,6 +830,7 @@ def build_run_executor(
     environ: Mapping[str, str],
     *,
     model: SynthesisModelPort | None = None,
+    live: LiveProvider | None = None,
 ) -> QueryRunExecutor:
     """Conversation run executor over the compiled briefing graph.
 
@@ -765,7 +843,9 @@ def build_run_executor(
     )
     briefing: BriefingUseCase | None = None
     unavailable = "provider_not_configured"
-    if provider is AnswerProvider.FIXTURE or model is not None:
+    if provider is AnswerProvider.LIVE and model is None and live is None:
+        live, unavailable = live_provider_or_reason(environ)
+    if provider is AnswerProvider.FIXTURE or model is not None or live is not None:
         settings = SearchSettings.from_environment(environ)
         candidates = None
         if settings.backend is SearchBackend.ELASTICSEARCH:
@@ -783,9 +863,8 @@ def build_run_executor(
             fallback_to_store=settings.fallback_to_postgres,
             hops=HopPolicy(enabled=settings.multi_hop),
             tuning=settings.retrieval_tuning(),
+            live=live,
         ).use_case
-    elif provider is AnswerProvider.LIVE:
-        unavailable = live_activation_refusal(environ)
     store = PostgresConversations(engine)
     return QueryRunExecutor(
         store=store,
@@ -797,19 +876,84 @@ def build_run_executor(
     )
 
 
-def live_activation_refusal(environ: Mapping[str, str]) -> str:
-    """Evaluate live activation; T6 ships no trusted issuer so it is refused."""
-    counter = FixtureTokenCounter()
+def live_provider_or_reason(
+    environ: Mapping[str, str],
+) -> tuple[LiveProvider | None, str]:
+    """Approved live provider, or ``None`` with the refusal code."""
     try:
-        _ = evaluate_activation(
-            bundled_activation_policy(),
-            bundled_activation_policy_sha256(),
-            bundled_synthesis_policy(),
-            read_provider_environment(environ),
-            "live",
-            NoTrustedIssuers(),
-            counter.identity,
-        )
+        return activate_live(environ), "provider_not_configured"
     except ProviderActivationError as error:
-        return str(getattr(error, "reason", "activation_refused"))
-    return "live_synthesis_adapter_not_wired"
+        return None, str(getattr(error, "reason", "activation_refused"))
+    except SecretFileError as error:
+        return None, f"key_file_{error.reason}"
+
+
+def live_activation_refusal(environ: Mapping[str, str]) -> str:
+    """Refusal code of live activation, or ``""`` when it is approved."""
+    live, reason = live_provider_or_reason(environ)
+    return "" if live is not None else reason
+
+
+# --- topic tagging (CPU classifier, optional ``tagging`` group) ------------
+
+TOPIC_CLASSIFIER_DIR_ENV = "EVENTLENS_RAG_TOPIC_CLASSIFIER_DIR"
+TRUSTED_TOPIC_CLASSIFIERS_ENV = "EVENTLENS_RAG_TRUSTED_TOPIC_CLASSIFIERS"
+TOPIC_TRUST_SCOPE_ENV = "EVENTLENS_RAG_TOPIC_TRUST_SCOPE"
+
+
+@dataclass(frozen=True, slots=True)
+class TopicTagger:
+    """Composed tagging use case plus the artifact facts it reports."""
+
+    use_case: ClassifyTopics
+    artifact_status: str
+    production: bool
+
+
+def build_topic_tagger(
+    database_url: str,
+    environ: Mapping[str, str],
+    scorer: TopicScorer | None = None,
+) -> TopicTagger:
+    """Load the artifact named by the environment; labels only if trusted.
+
+    ``EVENTLENS_RAG_TRUSTED_TOPIC_CLASSIFIERS`` lists exact model versions
+    (``<classifier_id>@<digest>``) whose decisions may become labels; empty by
+    default, so a candidate or baseline only stores scores and decisions.
+    """
+    directory = environ.get(TOPIC_CLASSIFIER_DIR_ENV, "").strip()
+    if not directory:
+        msg = f"{TOPIC_CLASSIFIER_DIR_ENV} is not configured"
+        raise NewsConfigurationError(msg)
+    try:
+        artifact = load_artifact(Path(directory))
+        chosen = scorer or load_scorer(artifact)
+    except (OSError, ValueError) as error:
+        msg = f"topic classifier artifact refused: {type(error).__name__}"
+        raise NewsConfigurationError(msg) from error
+    trusted = frozenset(
+        item.strip()
+        for item in environ.get(TRUSTED_TOPIC_CLASSIFIERS_ENV, "").split(",")
+        if item.strip()
+    )
+    if (
+        artifact.model_version in trusted
+        and not artifact.manifest.production
+        and environ.get(TOPIC_TRUST_SCOPE_ENV, "").strip() != "eval"
+    ):
+        # A candidate/baseline (e.g. trained on silver agent labels) may only
+        # publish labels inside an explicitly declared evaluation database.
+        msg = (
+            "non-production topic classifier listed as trusted; "
+            f"set {TOPIC_TRUST_SCOPE_ENV}=eval only for evaluation databases"
+        )
+        raise NewsConfigurationError(msg)
+    use_case = ClassifyTopics(
+        store=PostgresTopicClassifications(rag_engine(database_url)),
+        scorer=chosen,
+        identity=artifact.identity,
+        strategy=artifact.strategy,
+        policy=artifact.policy,
+        trusted=trusted,
+    )
+    return TopicTagger(use_case, artifact.manifest.status, artifact.manifest.production)

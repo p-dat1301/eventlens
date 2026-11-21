@@ -155,11 +155,11 @@ def counts(url: str) -> tuple[int, int, int]:
 
 
 def test_head_includes_source_version_revision(retrieval_url: str) -> None:
-    assert head_revision() == "rag_0004_news_backend"
+    assert head_revision() == "rag_0007_topic_classifier"
     with transaction(rag_engine(retrieval_url), read_only=True) as connection:
         assert scalar(
             execute(connection, "SELECT version_num FROM alembic_version")
-        ) == ("rag_0004_news_backend")
+        ) == ("rag_0007_topic_classifier")
 
 
 def test_repeated_import_creates_no_duplicate_revision_or_provenance(
@@ -395,7 +395,7 @@ def test_source_version_downgrade_only_when_empty(retrieval_url: str) -> None:
     with transaction(rag_engine(retrieval_url)) as connection:
         command.downgrade(alembic_config(connection), "rag_0001_baseline")
     assert not _relation_exists(retrieval_url, "rag_source_versions")
-    assert upgrade_head(retrieval_url) == "rag_0004_news_backend"
+    assert upgrade_head(retrieval_url) == "rag_0007_topic_classifier"
     _ = importer(retrieval_url).execute(
         validate_handoff(*batch_bytes([handoff_record(LONG)])), CALLER
     )

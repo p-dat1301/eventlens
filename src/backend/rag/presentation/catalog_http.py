@@ -90,6 +90,7 @@ def card_contract(card: ArticleCard) -> ArticleCardV1:
         processing_status=ProcessingStatus(
             metadata=card.metadata_status.value, summary=card.summary_status.value
         ),
+        lead_image_url=card.lead_image_url,
     )
 
 
@@ -114,7 +115,9 @@ def detail_contract(detail: ArticleDetail) -> ArticleDetailV1:
             LabelProvenanceV1(
                 kind=label.kind,
                 id=label.label_id,
-                provenance=cast("Literal['enrichment', 'manual']", label.provenance),
+                provenance=cast(
+                    "Literal['enrichment', 'manual', 'classifier']", label.provenance
+                ),
                 match_method=label.match_method,
                 model_version=label.model_version,
                 confidence=label.confidence,

@@ -23,7 +23,7 @@ import { RunView } from "./RunView"
 import { DraftScopeChip, parseScope, ScopeHelp, ScopeSummary, scopeKind } from "./ScopeSummary"
 import { SourcePane } from "./SourcePane"
 import { useFirstQuestion } from "./start"
-import { activeRun, isUncertain } from "./thread"
+import { isUncertain, openRun } from "./thread"
 import { useThread } from "./useThread"
 
 const MAX_QUESTION = 2_000
@@ -119,7 +119,7 @@ export const ChatPage = ({ conversationId }: { readonly conversationId: string |
         {conversationId === null ? (
           <ChatHome onSettled={refresh} />
         ) : (
-          <Thread key={conversationId} conversationId={conversationId} />
+          <Thread key={conversationId} conversationId={conversationId} onGone={refresh} />
         )}
       </section>
     </div>
@@ -214,7 +214,7 @@ const ConversationList = ({
                       setConfirming(null)
                     }}
                   >
-                    Xóa hẳn
+                    Xóa hội thoại
                   </button>
                   <button
                     className="btn btn-small btn-quiet"
@@ -265,8 +265,8 @@ const ChatHome = ({ onSettled }: { readonly onSettled: () => void }) => {
         <FailureCallout failure={first.failure} heading="h2">
           {isUncertain(first.failure) ? (
             <p>
-              Có thể hội thoại đã được tạo dù chưa nhận được phản hồi; nếu có, nó sẽ hiện trong danh
-              sách “Hội thoại của bạn”. Gửi lại sẽ tạo một hội thoại mới.
+              Có thể hội thoại đã được tạo dù chưa nhận được phản hồi. Gửi lại an toàn: cùng câu hỏi
+              sẽ mở đúng hội thoại máy chủ đã tạo, không tạo thêm hội thoại mới.
             </p>
           ) : null}
         </FailureCallout>
@@ -283,13 +283,20 @@ const ChatHome = ({ onSettled }: { readonly onSettled: () => void }) => {
   )
 }
 
-const Thread = ({ conversationId }: { readonly conversationId: string }) => {
-  const { chat } = useServices()
-  const thread = useThread(chat, conversationId)
+const Thread = ({
+  conversationId,
+  onGone,
+}: {
+  readonly conversationId: string
+  readonly onGone: () => void
+}) => {
+  const { chat, poll } = useServices()
+  const thread = useThread(chat, conversationId, { poll, onGone })
   const viewer = useCitationViewer(chat)
   const wide = useMediaQuery("(min-width: 72rem)")
   const { state } = thread
-  const active = activeRun(state)
+  // Blocks a new question while the server may still work on the previous one.
+  const active = openRun(state)
   const turnsRef = useRef<HTMLOListElement>(null)
   const [unseen, setUnseen] = useState(false)
   const seenTerminal = useRef<Set<string> | null>(null)
@@ -460,11 +467,13 @@ const Thread = ({ conversationId }: { readonly conversationId: string }) => {
             active !== null || state.submission?.phase === "sending" || conversation === null
           }
           busyReason={
-            active !== null
-              ? "Đang chờ câu trả lời trước."
-              : state.submission?.phase === "sending"
-                ? "Đang gửi…"
-                : null
+            active?.sync.status === "unconfirmed"
+              ? "Chưa xác nhận câu trả lời trước — bấm “Kiểm tra lại”."
+              : active !== null
+                ? "Đang chờ câu trả lời trước."
+                : state.submission?.phase === "sending"
+                  ? "Đang gửi…"
+                  : null
           }
           onSubmit={submit}
           seed={state.submission?.phase === "rejected" ? state.submission.question : null}

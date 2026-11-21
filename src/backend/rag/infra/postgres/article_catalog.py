@@ -142,7 +142,8 @@ PAGE_SQL: Final[Mapping[CatalogSort, LiteralString]] = {
 }
 
 # Card fields of selected current revisions: allowlisted document fields,
-# label sync / enrichment / summary state and the upstream version id.
+# label sync / enrichment / summary state, the upstream version id and that
+# version's own lead image (never another version's image).
 CARDS_SQL: LiteralString = """
 SELECT cur.article_id, cur.content_hash, d.title,
        d.document_json->>'canonical_url', d.source_id,
@@ -154,9 +155,7 @@ SELECT cur.article_id, cur.content_hash, d.title,
         ORDER BY j.updated_at DESC, j.job_id LIMIT 1),
        work.status, work.failure_code,
        summary.summary_text,
-       (SELECT v.article_version_id FROM rag_source_versions v
-        WHERE v.article_id = cur.article_id AND v.content_hash = cur.content_hash
-        ORDER BY v.recorded_at DESC, v.article_version_id LIMIT 1)
+       upstream.article_version_id, upstream.lead_image_url
 FROM rag_article_current cur
 JOIN rag_article_documents d
     ON d.article_id = cur.article_id AND d.content_hash = cur.content_hash
@@ -169,6 +168,12 @@ LEFT JOIN LATERAL (
     SELECT s.summary_text FROM rag_article_summaries s
     WHERE s.article_id = cur.article_id AND s.content_hash = cur.content_hash
     ORDER BY s.created_at DESC, s.summary_id LIMIT 1) summary ON true
+LEFT JOIN LATERAL (
+    SELECT v.article_version_id, img.lead_image_url FROM rag_source_versions v
+    LEFT JOIN rag_source_version_images img
+        ON img.article_version_id = v.article_version_id
+    WHERE v.article_id = cur.article_id AND v.content_hash = cur.content_hash
+    ORDER BY v.recorded_at DESC, v.article_version_id LIMIT 1) upstream ON true
 WHERE (cur.article_id, cur.content_hash) IN (
         SELECT * FROM unnest(%(ids)s::uuid[], %(hashes)s::text[]))
   AND cur.tombstoned_at IS NULL AND d.document_json IS NOT NULL
@@ -334,6 +339,7 @@ _CARD_ROWS = TypeAdapter(
             str | None,
             str | None,
             UUID | None,
+            str | None,
         ]
     ]
 )
@@ -542,11 +548,13 @@ class PostgresArticleCatalog:
             _summary_failure,
             summary_text,
             upstream,
+            lead_image,
         ) in found:
             cards[article_id] = ArticleCard(
                 article_id=article_id,
                 article_version_id=content_hash,
                 upstream_version_id=upstream,
+                lead_image_url=lead_image,
                 title=title,
                 source=SourceRef(source_id, source_name, source_domain),
                 canonical_url=url,

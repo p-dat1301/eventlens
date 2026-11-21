@@ -35,6 +35,10 @@ demonstration policy, not canonical business policy.
 
 ## Data Boundary
 
+For the news catalog and RAG batch import, see the [data mapping and handoff
+guide](docs/rag-data-handoff.md), including a runnable v2 sample with lead
+image URLs.
+
 Data team publishes Silver data independently. Current frozen inputs:
 
 - `article.v1`
@@ -98,6 +102,9 @@ Real-model benchmark (local Hugging Face cache, pinned revisions, `uv sync --gro
 and the benchmark rules: `docs/search-evaluation.md`. Index lifecycle: `docs/search-indexing.md`.
 
 ## Containers
+
+For the news web and chatbot, follow the [deployment and operations guide](docs/deployment.md).
+It covers the persistent demo stack, batch import with images, and live OpenAI.
 
 ```bash
 make up

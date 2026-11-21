@@ -4,6 +4,11 @@ The revision goes through ``persist_revision`` (the same persist-first path as
 ingest), so the ``rag_article_current`` trigger writes the search outbox event
 in the same transaction. Re-importing an unchanged version touches nothing
 that the trigger reports (same content hash), so no duplicate event is queued.
+
+A declared lead image URL (handoff v2) is bound to the upstream version in
+``rag_source_version_images``: added once (also for a version first imported
+through v1), kept on replays, and a different URL for the same version is a
+conflict. An undeclared or ``null`` image never removes a recorded one.
 """
 
 from collections.abc import Sequence
@@ -25,11 +30,13 @@ from backend.rag.infra.postgres.engine import transaction
 from backend.rag.infra.postgres.models import (
     ArticleCurrentRow,
     ArticleDocumentRow,
+    SourceVersionImageRow,
     SourceVersionRow,
 )
 from backend.rag.infra.postgres.store import persist_revision
 
 _ROW = SourceVersionRow
+_IMAGE = SourceVersionImageRow
 # Wider than SQLAlchemy's typed select overloads; validated explicitly instead.
 _PROVENANCE_ROWS: TypeAdapter[
     list[
@@ -46,6 +53,7 @@ _PROVENANCE_ROWS: TypeAdapter[
             datetime | None,
             str,
             int,
+            str | None,
         ]
     ]
 ] = TypeAdapter(
@@ -63,6 +71,7 @@ _PROVENANCE_ROWS: TypeAdapter[
             datetime | None,
             str,
             int,
+            str | None,
         ]
     ]
 )
@@ -127,6 +136,7 @@ def _persist_one(
             revision_inserted=False,
             provenance_inserted=False,
             current=_is_current(connection, document),
+            image_inserted=_bind_image(connection, provenance),
         )
     _require_newer(connection, document, provenance)
     persist_revision(connection, document)
@@ -170,7 +180,38 @@ def _persist_one(
         revision_inserted=not existed,
         provenance_inserted=inserted,
         current=_is_current(connection, document),
+        image_inserted=_bind_image(connection, provenance),
     )
+
+
+def _bind_image(connection: Connection, provenance: SourceProvenance) -> bool:
+    """Record the declared image of this upstream version once; never replace."""
+    url = provenance.lead_image_url
+    if url is None:
+        return False
+    inserted = (
+        connection.execute(
+            insert(_IMAGE)
+            .values(
+                article_version_id=provenance.article_version_id,
+                lead_image_url=url,
+                export_id=provenance.export_id,
+            )
+            .on_conflict_do_nothing(index_elements=[_IMAGE.article_version_id])
+            .returning(_IMAGE.article_version_id)
+        ).first()
+        is not None
+    )
+    if inserted:
+        return True
+    stored = connection.scalar(
+        select(_IMAGE.lead_image_url).where(
+            _IMAGE.article_version_id == provenance.article_version_id
+        )
+    )
+    if stored != url:
+        raise ProvenanceConflictError(provenance.article_version_id)
+    return False
 
 
 def _is_current(connection: Connection, document: ArticleDocument) -> bool:
@@ -280,6 +321,21 @@ class PostgresSourceVersions:
         # JSON text, not the decoded JSONB dict: the contract model is strict.
         return tuple(ArticleDocument.model_validate_json(text) for text in texts)
 
+    def articles_from_exports(
+        self, export_ids: tuple[str, ...], article_ids: tuple[UUID, ...]
+    ) -> tuple[UUID, ...]:
+        """Which of ``article_ids`` already have a version from ``export_ids``."""
+        if not export_ids or not article_ids:
+            return ()
+        with transaction(self.engine, read_only=True) as connection:
+            found = connection.scalars(
+                select(_ROW.article_id)
+                .distinct()
+                .where(_ROW.export_id.in_(export_ids), _ROW.article_id.in_(article_ids))
+                .order_by(_ROW.article_id)
+            ).all()
+        return tuple(found)
+
     def provenance_for(
         self, article_ids: tuple[UUID, ...]
     ) -> tuple[SourceProvenance, ...]:
@@ -299,7 +355,9 @@ class PostgresSourceVersions:
                     _ROW.updated_at_source,
                     _ROW.language,
                     _ROW.word_count,
+                    _IMAGE.lead_image_url,
                 )
+                .outerjoin(_IMAGE, _IMAGE.article_version_id == _ROW.article_version_id)
                 .where(_ROW.article_id.in_(article_ids))
                 .order_by(_ROW.article_id, _ROW.recorded_at, _ROW.article_version_id)
             ).all()
@@ -318,6 +376,7 @@ class PostgresSourceVersions:
                 updated_at_source=updated,
                 language=language,
                 word_count=words,
+                lead_image_url=image,
             )
             for (
                 article_id,
@@ -332,5 +391,6 @@ class PostgresSourceVersions:
                 updated,
                 language,
                 words,
+                image,
             ) in typed
         )

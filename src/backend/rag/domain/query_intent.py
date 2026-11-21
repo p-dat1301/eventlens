@@ -140,6 +140,46 @@ def _folded(query: str) -> str:
     return normalize("NFC", query).casefold()
 
 
+class NewsFeedWindow(StrEnum):
+    """Time window for an unscoped request to browse the news."""
+
+    TODAY = "today"
+    LATEST = "latest"
+
+
+_FEED_REQUEST_PARTS: Final = (
+    r"(?:(?:hôm nay|nay) )?(?:(?:cho (?:tôi|mình|em)|tổng hợp|điểm qua|tóm tắt) )?",
+    r"(?:(?:xem|biết|đọc) )?(?:có )?tin(?: tức)?(?: gì)?",
+    r"(?: mới nhất| mới| nổi bật| hot)?(?: (?:hôm nay|nay))?",
+    r"(?: (?:không|nào|vậy|nhé|ạ))?",
+)
+_FEED_REQUEST: Final = re.compile("".join(_FEED_REQUEST_PARTS))
+_FEED_TODAY: Final = re.compile(r"\b(?:hôm nay|nay)\b")
+_FEED_FRESH: Final = re.compile(r"\b(?:mới(?: nhất)?|nổi bật|hot)\b")
+_TODAY_SHORTHAND: Final = re.compile(r"(?:hôm nay|nay) (?:có )?gì (?:mới|hot)")
+_TODAY_EVENTS: Final = re.compile(
+    r"(?:hôm nay|nay) (?:có )?(?:vụ|chuyện|sự kiện) gì(?: mới| nổi bật| không| vậy)?"
+)
+_TODAY_QUESTION: Final = re.compile(r"^(?:hôm nay|ngày hôm nay)\b")
+
+
+def asks_about_today(question: str) -> bool:
+    """Recognize a question that opens with an explicit same-day request."""
+    return _TODAY_QUESTION.match(_folded(question).strip()) is not None
+
+
+def news_feed_window(question: str) -> NewsFeedWindow | None:
+    """Recognize broad fresh-news requests with no named subject."""
+    text = " ".join(re.sub(r"[?.!,…:]+", " ", _folded(question)).split())
+    if _TODAY_SHORTHAND.fullmatch(text) or _TODAY_EVENTS.fullmatch(text):
+        return NewsFeedWindow.TODAY
+    if _FEED_REQUEST.fullmatch(text) is None:
+        return None
+    if _FEED_TODAY.search(text):
+        return NewsFeedWindow.TODAY
+    return NewsFeedWindow.LATEST if _FEED_FRESH.search(text) else None
+
+
 def classify_intent(query: str) -> IntentDecision:
     """Classify one query with the frozen cue lists (pure, deterministic)."""
     folded = _folded(query)

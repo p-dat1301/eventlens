@@ -24,6 +24,8 @@ from backend.rag.application.ports.access import AccessPolicy
 from backend.rag.application.ports.catalog import ArticleCatalogStore
 from backend.rag.application.ports.conversations import (
     ConversationStore,
+    CreateResult,
+    CreationKey,
     NewRun,
     SessionStore,
     SubmitResult,
@@ -148,11 +150,38 @@ class Conversations:
     answers_enabled: bool
 
     def create(
-        self, principal: SessionPrincipal, scope: ConversationScope, title: str | None
-    ) -> Conversation:
-        """Validate the scope against current data, then persist it."""
+        self,
+        principal: SessionPrincipal,
+        scope: ConversationScope,
+        title: str | None,
+        idempotency_key: str | None = None,
+    ) -> CreateResult:
+        """Validate the scope against current data, then persist it.
+
+        With an ``Idempotency-Key`` (scoped to the session owner) the key is
+        bound to the canonical request (scope definition + title): a replay
+        returns the same conversation, a different body is a conflict. A
+        replay is answered before re-validating the scope against the
+        catalog, so it returns what the first request created.
+        """
         if title is not None and len(title) > MAX_TITLE_CHARS:
             raise ScopeInvalidError("title_too_long")
+        if idempotency_key is not None and not _IDEMPOTENCY_KEY.match(idempotency_key):
+            raise ScopeInvalidError("invalid_idempotency_key")
+        key = None
+        if idempotency_key is not None:
+            body = json.dumps(
+                {"scope": scope.canonical(), "title": title},
+                sort_keys=True,
+                ensure_ascii=False,
+                separators=(",", ":"),
+            )
+            key = CreationKey(
+                idempotency_key, hashlib.sha256(body.encode()).hexdigest()
+            )
+            replayed = self.store.replay_creation(principal.owner_id, key)
+            if replayed is not None:
+                return CreateResult(replayed, created=False)
         try:
             if scope.scope_type is ScopeType.ARTICLES:
                 ids = tuple(p.article_id for p in scope.articles)
@@ -169,7 +198,7 @@ class Conversations:
         except CatalogStorageError:
             raise ConversationStorageError from None
         return self.store.create(
-            principal.owner_id, uuid4(), title, scope.canonical(), scope.digest()
+            principal.owner_id, uuid4(), title, scope.canonical(), scope.digest(), key
         )
 
     def list(

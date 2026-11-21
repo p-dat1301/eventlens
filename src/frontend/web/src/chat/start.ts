@@ -6,6 +6,7 @@ import { newUuid } from "../lib/hooks"
 import { navigate } from "../lib/router"
 import { type DraftScope, toScopeRequest } from "./draft"
 import { writePending } from "./pending"
+import { isUncertain } from "./thread"
 
 /**
  * First question of a new conversation, sent from the /chat composer:
@@ -17,9 +18,12 @@ import { writePending } from "./pending"
  * 3. the thread page submits it (same key on every retry, reload included).
  *
  * A failed create is never retried automatically and the question stays in
- * the box. The create endpoint has no server-side idempotency: when its
- * response is lost (timeout/network) the conversation may exist anyway; the
- * list is refreshed so it shows up, but exactly-once cannot be guaranteed.
+ * the box. Each create *intent* (draft scope + title) carries one
+ * Idempotency-Key, kept while its outcome is uncertain (timeout, network,
+ * 5xx): sending the same question again replays the conversation the server
+ * may already have created instead of making a second one. A changed question
+ * or scope, a definitive answer, or a success starts a new intent (new key).
+ * The key lives in memory only: a reload starts a new intent.
  */
 export const useFirstQuestion = (onSettled: () => void) => {
   const { chat } = useServices()
@@ -27,6 +31,7 @@ export const useFirstQuestion = (onSettled: () => void) => {
   const [failure, setFailure] = useState<ApiFailure | null>(null)
   const inFlight = useRef(false)
   const abort = useRef<AbortController | null>(null)
+  const intent = useRef<{ readonly fingerprint: string; readonly key: string } | null>(null)
 
   useEffect(() => () => abort.current?.abort(), [])
 
@@ -39,20 +44,24 @@ export const useFirstQuestion = (onSettled: () => void) => {
       abort.current = controller
       setPending(true)
       setFailure(null)
-      const result = await chat.createConversation(
-        toScopeRequest(scope),
-        conversationTitle(question),
-        controller.signal,
-      )
+      const request = toScopeRequest(scope)
+      const title = conversationTitle(question)
+      const fingerprint = JSON.stringify({ scope: request, title })
+      const key = intent.current?.fingerprint === fingerprint ? intent.current.key : newUuid()
+      intent.current = { fingerprint, key }
+      const result = await chat.createConversation(request, title, key, controller.signal)
       inFlight.current = false
       if (controller.signal.aborted) return false
       setPending(false)
       if (!result.ok) {
+        // Uncertain: keep the key so "Gửi" again replays; definitive: new intent.
+        if (!isUncertain(result.failure)) intent.current = null
         if (result.failure.kind !== "cancelled") setFailure(result.failure)
         // A lost response may hide a created conversation: show the real list.
         onSettled()
         return false
       }
+      intent.current = null
       const id = result.data.conversation_id
       writePending(id, { key: newUuid(), question, auto: true })
       onSettled()

@@ -15,6 +15,7 @@ from backend.rag.infra.postgres.models import (
     ArticleDocumentRow,
     ChunkRow,
     EnrichmentJobRow,
+    SourceVersionImageRow,
     SourceVersionRow,
 )
 
@@ -48,6 +49,7 @@ def table_counts(database_url: str) -> dict[str, int]:
         ArticleDocumentRow,
         ArticleCurrentRow,
         SourceVersionRow,
+        SourceVersionImageRow,
         EnrichmentJobRow,
         ChunkRow,
     )

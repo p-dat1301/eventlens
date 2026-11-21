@@ -53,6 +53,22 @@ class NewRun:
 
 
 @dataclass(frozen=True, slots=True)
+class CreationKey:
+    """Idempotency-Key of one create intent, bound to its canonical body."""
+
+    idempotency_key: str
+    request_sha256: str
+
+
+@dataclass(frozen=True, slots=True)
+class CreateResult:
+    """The conversation (new or replayed) and whether it was created now."""
+
+    conversation: Conversation
+    created: bool
+
+
+@dataclass(frozen=True, slots=True)
 class SubmitResult:
     """The run (new or replayed) and whether it was created now."""
 
@@ -63,15 +79,30 @@ class SubmitResult:
 class ConversationStore(Protocol):
     """Conversations, messages, runs and citations."""
 
-    def create(
+    def create(  # noqa: PLR0913, PLR0917 - one insert, explicit fields
         self,
         owner_id: UUID,
         conversation_id: UUID,
         title: str | None,
         scope: dict[str, object],
         scope_sha256: str,
-    ) -> Conversation:
-        """Insert a conversation."""
+        key: CreationKey | None = None,
+    ) -> CreateResult:
+        """Insert a conversation; with ``key``, replay or refuse a reused key.
+
+        Same owner + key + request hash returns the conversation created by
+        the first request (``created=False``); a different hash raises
+        ``IdempotencyConflictError``; a key whose conversation was deleted
+        raises ``ConversationNotFoundError`` (never a new conversation).
+        """
+        ...
+
+    def replay_creation(self, owner_id: UUID, key: CreationKey) -> Conversation | None:
+        """The conversation ``key`` already created for this owner, or ``None``.
+
+        Raises like ``create`` for a reused key with another body or a
+        deleted conversation.
+        """
         ...
 
     def list(

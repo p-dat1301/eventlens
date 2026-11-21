@@ -6,6 +6,20 @@ import type { ApiFailure } from "../api/http"
 // question) ordered by sequence; each run's live state comes from
 // GET /runs/{id}. Nothing here is guessed: a run without a server response
 // shows only its question and the status the server reported.
+//
+// Two separate things are tracked per run:
+// - `run`: the last snapshot the server returned (its status is the server's);
+// - `sync`: whether the client is still following that run. A failed request
+//   changes only `sync`, never the run's status:
+//   - tracking: being read/polled (`failure`: last transient error, retrying);
+//   - unconfirmed: no longer followed (monitoring window over, or the read
+//     failed); the snapshot may be stale and a retry re-reads it;
+//   - unavailable: 404/403, the run is gone or not accessible to this session.
+
+export type RunSync =
+  | { readonly status: "tracking"; readonly failure: ApiFailure | null }
+  | { readonly status: "unconfirmed"; readonly failure: ApiFailure | null }
+  | { readonly status: "unavailable"; readonly failure: ApiFailure }
 
 export type RunEntry = {
   readonly runId: string
@@ -13,8 +27,16 @@ export type RunEntry = {
   readonly question: string
   readonly run: Run | null
   readonly statusUrl: string
-  readonly loadFailure: ApiFailure | null
+  readonly sync: RunSync
+  /** Bumped by an explicit retry: restarts following with an immediate read. */
+  readonly syncEpoch: number
 }
+
+const TRACKING: RunSync = { status: "tracking", failure: null }
+
+/** 404/403 on a run or conversation: gone, or owned by another session. */
+export const isGone = (failure: ApiFailure): boolean =>
+  failure.kind === "api" && (failure.status === 404 || failure.status === 403)
 
 export type Submission = {
   readonly key: string
@@ -44,6 +66,8 @@ export type ThreadAction =
   | { readonly type: "load_failed"; readonly failure: ApiFailure }
   | { readonly type: "run"; readonly run: Run }
   | { readonly type: "run_failed"; readonly runId: string; readonly failure: ApiFailure }
+  | { readonly type: "run_sync_issue"; readonly runId: string; readonly failure: ApiFailure }
+  | { readonly type: "run_unconfirmed"; readonly runId: string }
   | { readonly type: "run_retry"; readonly runId: string }
   | { readonly type: "submit"; readonly key: string; readonly question: string }
   | { readonly type: "accepted"; readonly accepted: RunAccepted; readonly question: string }
@@ -74,7 +98,8 @@ export const entriesFromMessages = (messages: readonly Message[]): RunEntry[] =>
       question: message.content,
       run: null,
       statusUrl: runPath(message.run_id),
-      loadFailure: null,
+      sync: TRACKING,
+      syncEpoch: 0,
     })
   }
   return [...byRun.values()]
@@ -94,9 +119,14 @@ export const threadReducer = (state: ThreadState, action: ThreadAction): ThreadS
       const fresh = entriesFromMessages(action.messages)
       // Keep run details already fetched for entries that still exist.
       const known = new Map(state.runs.map((entry) => [entry.runId, entry]))
+      // An unavailable run stays unavailable (re-reading it would loop).
       const merged = fresh.map((entry) => {
         const previous = known.get(entry.runId)
-        return previous?.run ? { ...entry, run: previous.run } : entry
+        if (previous === undefined) return entry
+        const kept = previous.run ? { ...entry, run: previous.run } : entry
+        return previous.sync.status === "unavailable"
+          ? { ...kept, sync: previous.sync, syncEpoch: previous.syncEpoch }
+          : kept
       })
       // A just-accepted run may not be in the history page yet: keep it.
       for (const entry of state.runs) {
@@ -126,22 +156,33 @@ export const threadReducer = (state: ThreadState, action: ThreadAction): ThreadS
           question: action.run.question,
           run: action.run,
           statusUrl: existing?.statusUrl ?? runPath(action.run.run_id),
-          loadFailure: null,
+          sync: TRACKING,
+          syncEpoch: existing?.syncEpoch ?? 0,
         }),
       }
     }
     case "run_failed":
-      return {
-        ...state,
-        runs: state.runs.map((entry) =>
-          entry.runId === action.runId ? { ...entry, loadFailure: action.failure } : entry,
-        ),
-      }
+      // The read failed definitively; the run keeps the status the server last reported.
+      return updateSync(state, action.runId, () =>
+        isGone(action.failure)
+          ? { status: "unavailable", failure: action.failure }
+          : { status: "unconfirmed", failure: action.failure },
+      )
+    case "run_sync_issue":
+      return updateSync(state, action.runId, (sync) =>
+        sync.status === "tracking" ? { status: "tracking", failure: action.failure } : sync,
+      )
+    case "run_unconfirmed":
+      return updateSync(state, action.runId, (sync) =>
+        sync.status === "tracking" ? { status: "unconfirmed", failure: sync.failure } : sync,
+      )
     case "run_retry":
       return {
         ...state,
         runs: state.runs.map((entry) =>
-          entry.runId === action.runId ? { ...entry, loadFailure: null } : entry,
+          entry.runId === action.runId
+            ? { ...entry, sync: TRACKING, syncEpoch: entry.syncEpoch + 1 }
+            : entry,
         ),
       }
     case "submit":
@@ -171,7 +212,8 @@ export const threadReducer = (state: ThreadState, action: ThreadAction): ThreadS
               question: action.question,
               run: null,
               statusUrl: action.accepted.status_url,
-              loadFailure: null,
+              sync: TRACKING,
+              syncEpoch: 0,
             }),
       }
     }
@@ -196,13 +238,37 @@ export const threadReducer = (state: ThreadState, action: ThreadAction): ThreadS
   }
 }
 
-/** The run the server still works on (at most one per conversation). */
-export const activeRun = (state: ThreadState): RunEntry | null =>
-  state.runs.find((entry) => entry.run !== null && !isTerminal(entry.run.status)) ?? null
+const updateSync = (
+  state: ThreadState,
+  runId: string,
+  next: (sync: RunSync) => RunSync,
+): ThreadState => ({
+  ...state,
+  runs: state.runs.map((entry) =>
+    entry.runId === runId ? { ...entry, sync: next(entry.sync) } : entry,
+  ),
+})
+
+/**
+ * The run the server may still be working on (at most one per conversation):
+ * its last snapshot is not terminal and it is not known to be gone. It blocks
+ * a new question; whether it is still followed is `entry.sync`.
+ */
+export const openRun = (state: ThreadState): RunEntry | null =>
+  state.runs.find(
+    (entry) =>
+      entry.run !== null && !isTerminal(entry.run.status) && entry.sync.status !== "unavailable",
+  ) ?? null
+
+/** The open run the client is following (polled). */
+export const activeRun = (state: ThreadState): RunEntry | null => {
+  const open = openRun(state)
+  return open !== null && open.sync.status === "tracking" ? open : null
+}
 
 /** Entries whose run state has not been read yet (history or just accepted). */
 export const unhydrated = (state: ThreadState): readonly RunEntry[] =>
-  state.runs.filter((entry) => entry.run === null && entry.loadFailure === null)
+  state.runs.filter((entry) => entry.run === null && entry.sync.status === "tracking")
 
 /** A submit outcome where the server may or may not have stored the run. */
 export const isUncertain = (failure: ApiFailure): boolean =>

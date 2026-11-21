@@ -1,58 +1,52 @@
-# Dữ liệu bài viết cần bàn giao để kiểm thử RAG EventLens
+# Bàn giao dữ liệu bài viết cho EventLens
 
-Tài liệu này dành cho nhóm dữ liệu. Nhóm dữ liệu **chỉ cung cấp bài viết đã thu thập và trích xuất**. Nhóm EventLens tự chuẩn bị câu hỏi, đáp án tham chiếu, nhãn đánh giá và chạy thử BM25, semantic search, hybrid search, reranker.
+Nhóm dữ liệu xuất bài đã thu thập theo `eventlens-rag-handoff-v2`. EventLens kiểm tra batch, nhập dữ liệu vào PostgreSQL, chia đoạn và lập chỉ mục. Luồng này đã dùng để nạp demo và hiện hỗ trợ cơ sở dữ liệu thử nghiệm có tên kết thúc bằng `_eval`.
 
-## 1. Cần gửi những gì?
+## Bên mapping xuất gì?
 
-Mỗi bản ghi là **một bài viết với toàn văn đã trích xuất**, không chỉ URL, tiêu đề hoặc bản tóm tắt.
+Đóng gói hai file cùng thư mục hoặc trong một ZIP:
 
-| Trường | Yêu cầu | Ý nghĩa |
-| --- | --- | --- |
-| `article_id` | Bắt buộc; ID ổn định, giữ nguyên khi bài được cập nhật | Nhận diện bài và tránh nạp trùng. UUID là phù hợp nhất; nếu hệ thống nguồn dùng ID khác, gửi nguyên ID đó để EventLens lập bảng ánh xạ. |
-| `canonical_url` | Bắt buộc | URL chính của bài. |
-| `title` | Bắt buộc, không rỗng | Tiêu đề đúng như đã trích xuất. |
-| `content` | Bắt buộc, không rỗng | Toàn văn dạng văn bản thuần, giữ đoạn và dấu câu; không gửi HTML trong trường này. |
-| `source_name` | Bắt buộc | Tên nguồn xuất bản. |
-| `source_domain` | Bắt buộc | Domain của nguồn, ví dụ `example.org`. |
-| `published_at` | Gửi nếu biết; nếu không biết ghi `null` | Thời gian **nguồn xuất bản**, ISO 8601 UTC (`...Z`). Không thay bằng thời gian crawl hoặc thời gian nạp RAG. |
-| `language` | Nên gửi nếu đã xác định | Mã ngôn ngữ như `vi`, `en`. Nếu thiếu, nhóm EventLens sẽ xử lý khi xây adapter nhập dữ liệu. |
+- `articles.jsonl` mã hóa UTF-8, mỗi dòng là một bài có toàn văn dạng văn bản thuần. Xem [các trường của bản ghi](api-contract-va-services.md#schema-handoffarticle).
+- `manifest.json` khai báo schema v2, `export_id`, SHA-256 và số byte của chính file JSONL, tổng số bài, phân bố theo nguồn, ngôn ngữ và trạng thái xử lý, mốc thời gian, số bài có và thiếu ảnh. Tính lại các giá trị từ file cuối cùng sau khi xuất. Xem [các trường của manifest](api-contract-va-services.md#schema-handoffmanifestv2).
 
-Nếu đã có sẵn, gửi thêm `source_id`, `updated_at_source`, `fetched_at` và `tags`. Các trường này hỗ trợ kiểm tra nguồn, bản cập nhật và lọc dữ liệu; không cần tự tạo giá trị khi hệ thống nguồn không có.
+| Dữ liệu nguồn | Trường trong batch và quy tắc |
+| --- | --- |
+| Danh tính bài và nguồn | `article_id` và `source_id` là UUID ổn định qua các lần xuất. Nếu ID nguồn dùng kiểu khác, mapper cần giữ một quy tắc ánh xạ UUID ổn định. `canonical_url` thuộc `source_domain` hoặc tên miền con. |
+| Phiên bản bài | `article_version_id` là UUID bất biến cho từng phiên bản upstream. Khi toàn văn thay đổi, giữ `article_id`, cấp `article_version_id` mới và cung cấp thời điểm upstream mới hơn. Import dùng `updated_at_source`, hoặc `fetched_at` nếu thời điểm cập nhật là `null`. |
+| Nội dung và nguồn gốc | Gửi `title`, `content`, `language`, `content_hash`, `word_count`, thông tin parser, normalizer và trạng thái chất lượng theo schema. EventLens giữ hash upstream và tự tính hash theo nội dung NFC dùng cho truy xuất, trích dẫn. |
+| Thời gian | Dùng ISO 8601 UTC. Nếu chưa biết thời gian xuất bản hoặc cập nhật, ghi `null` ở trường tương ứng. `fetched_at` là thời gian thu thập thực tế. |
+| Ảnh đại diện | Mỗi dòng v2 đều có `lead_image_url`, là URL HTTPS tối đa 2048 ký tự hoặc `null`. Nếu có ảnh, dùng URL mà trình duyệt tải được. Ảnh gắn với đúng phiên bản upstream. |
 
-**Bài được cập nhật:** gửi lại cùng `article_id` và nội dung mới; giữ `updated_at_source` nếu có. Nếu muốn thử tình huống xóa bài, báo riêng danh sách ID đã xóa. Định dạng bài viết dưới đây chưa biểu diễn thao tác xóa.
+Khi retry, gửi lại đúng batch. Khi gửi batch mới, cấp `export_id` riêng. `selection.exclude_export_ids` là danh sách các export đã được loại ra khi lấy mẫu. Với luồng cập nhật cần gửi lại bài từ các batch trước, để danh sách này rỗng và đặt `excluded_article_count` bằng 0 nếu không loại bài.
 
-## 2. Định dạng bàn giao
+Phần ingest, chunk, embedding, tóm tắt, gắn tag và đánh giá retrieval thuộc EventLens. Nhóm mapping cần cung cấp schema và dữ liệu nguồn theo bảng trên.
 
-Gửi `articles.jsonl` mã hóa UTF-8: **mỗi dòng là một JSON của một bài**. Dấu xuống dòng bên trong `content` được ghi dưới dạng `\n`. Có thể nén file thành ZIP và gửi qua nơi chia sẻ riêng của dự án. Ghi kèm ngày xuất dữ liệu, tổng số bài và những nguồn được lấy mẫu.
+## Chạy thử trên checkout
 
-Ví dụ **một dòng** trong `articles.jsonl` (dữ liệu hư cấu):
+Bộ mẫu trong [fixtures/rag/handoff-v2](../fixtures/rag/handoff-v2/) có một bài với URL ảnh minh họa và một bài có ảnh bằng `null`. URL minh họa dùng để kiểm tra mapping, còn kiểm tra tải ảnh trên web cần URL thật từ batch nguồn.
 
-```json
-{"article_id":"11111111-1111-4111-8111-111111111111","canonical_url":"https://example.org/bai-viet/pha-riverside","title":"Thông báo điều chỉnh lịch phà Riverside","content":"Tuyến phà Riverside tạm dừng lúc 09:00 UTC do thời tiết xấu.\nTuyến hoạt động trở lại lúc 14:00 UTC cùng ngày.","source_name":"Nguồn minh họa","source_domain":"example.org","published_at":"2026-10-20T08:00:00Z","language":"vi"}
+```sh
+uv sync --locked
+uv run eventlens-rag handoff-validate \
+  --articles fixtures/rag/handoff-v2/articles.jsonl \
+  --manifest fixtures/rag/handoff-v2/manifest.json
 ```
 
-Các ID, URL và nội dung trong ví dụ chỉ để minh họa. Hãy gửi giá trị thật từ hệ thống nguồn; không điền một thời điểm hoặc ID giả để thay cho dữ liệu còn thiếu.
+Kết quả mong đợi là `ok: true`, `valid_records: 2` và `error_count: 0`. Bên mapping thay hai đường dẫn bằng batch của mình để chạy cùng phép kiểm. Validator kiểm SHA-256, số byte, số dòng, thống kê manifest và điều kiện của từng bài. Báo cáo cho biết mã lỗi và dòng tương ứng.
 
-## 3. Số lượng cần cho từng lần thử
+Với một PostgreSQL có pgvector và cơ sở dữ liệu thử nghiệm trống tên đuôi `_eval`, đặt DSN vào `EVENTLENS_RAG_EVAL_DATABASE_URL` rồi chạy:
 
-| Mục đích | Số bài đề nghị | Cách chọn |
-| --- | ---: | --- |
-| Kiểm định schema và đường nạp | 20–50 | Lấy bài thật từ vài nguồn, gồm bài tiếng Việt, bài tiếng Anh nếu có và một số bài dài. |
-| Thử ban đầu BM25/semantic/reranker | 300–500 | Lấy mẫu đại diện theo nguồn, thời gian, chủ đề và độ dài; giữ cả bài gần giống, bài tiếp diễn và bài không liên quan. |
-| Benchmark để chọn cấu hình | 2.000–5.000 | Mở rộng cùng cách lấy mẫu. Nhóm EventLens sẽ tự tạo và gán nhãn câu hỏi trên tập này. |
+```sh
+EVENTLENS_RAG_DATABASE_URL="$EVENTLENS_RAG_EVAL_DATABASE_URL" uv run eventlens-rag migrate
+uv run eventlens-rag handoff-import \
+  --articles fixtures/rag/handoff-v2/articles.jsonl \
+  --manifest fixtures/rag/handoff-v2/manifest.json
+```
 
-Các con số trên là **mục tiêu cho phép thử**, không phải điều kiện bắt buộc của schema. Để so sánh tốc độ ở quy mô lớn, EventLens có thể xin thêm một tập bài chưa gán nhãn sau.
+Lần đầu báo `revisions_inserted: 2`, `provenance_inserted: 2` và `images_inserted: 1`. Chạy lại cùng lệnh cho ba số đều bằng 0. Batch lỗi hoặc xung đột phiên bản ghi nhận lỗi và rollback toàn bộ. Sau import, EventLens chạy `eventlens-rag rebuild` bằng cùng cơ sở dữ liệu để tạo vector. Cấu hình OpenAI cho bước này và truy vấn live nằm trong [hướng dẫn OpenAI](live-openai.md).
 
-## 4. EventLens sẽ tự xử lý sau khi nhận
+## Phạm vi nghiệm thu với bên dữ liệu
 
-- Kiểm schema, ID trùng, URL và thời gian; chuẩn hóa văn bản Unicode NFC.
-- Tính hash nội dung, số từ, thời gian nạp/xử lý và các thông tin nội bộ của bản bài hiện hành.
-- Chia bài thành các đoạn tìm kiếm, tạo embedding và lập chỉ mục lexical/vector; chạy enrichment khi được cấu hình.
-- Tạo evidence span/offset cho đoạn trích dẫn từ nội dung đã chuẩn hóa.
-- Tạo câu hỏi và nhãn gold ở cấp **đoạn văn** để đánh giá retrieval, trích dẫn và câu trả lời. Nhóm dữ liệu **không cần gửi câu hỏi, đáp án, nhãn liên quan, embedding hoặc vector**.
+Hai bên dùng một batch nhỏ từ mapper thật, gồm bài có ảnh, bài thiếu ảnh và một cập nhật nội dung ở batch tiếp theo. Nghiệm thu bằng báo cáo validate, số bài và ảnh sau import, kết quả import lặp, revision hiện hành sau cập nhật, và truy vấn tìm lại bài đã lập chỉ mục.
 
-## 5. Ranh giới với lệnh ingestion hiện tại
-
-`articles.jsonl` ở trên là **định dạng bàn giao tối giản đề xuất**, chưa phải đầu vào trực tiếp của CLI. Hiện `eventlens-rag-worker ingest` nhận **một `ArticleBundle` JSON cho mỗi bài** theo contract `article.v1`; contract đó còn bắt buộc metadata `raw`, `processing`, `duplicate` và `media`. EventLens cần viết adapter nhập `articles.jsonl` hoặc dùng `ArticleBundle` đầy đủ nếu nhóm dữ liệu đã xuất đúng contract ấy. EventLens không nên tự điền metadata crawl/duplicate giả chỉ để qua validation.
-
-Vì vậy, nhóm dữ liệu có thể gửi tập bài theo mục 1–2 trước; việc chuyển sang contract nội bộ và nạp vào RAG do nhóm EventLens đảm trách.
+Nếu tích hợp cần đồng bộ thường xuyên, hai bên cần thống nhất tiếp cách chuyển batch, lịch chạy và retry, cách biểu diễn xóa bài, và cách gửi bản sửa chỉ đổi tiêu đề hoặc metadata. Importer hiện nhận batch thủ công vào DB `*_eval` và từ chối thay đổi metadata của bài khi hash toàn văn không đổi. Luồng `ArticleBundle` qua worker là một contract riêng.

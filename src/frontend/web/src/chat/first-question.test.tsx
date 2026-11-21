@@ -13,7 +13,7 @@ import {
   run,
   VERSION_A,
 } from "../test/news-fixtures"
-import { byText, click, mountApp, settle, text, typeInto, unmountApp } from "../test/render"
+import { byText, click, go, mountApp, settle, text, typeInto, unmountApp } from "../test/render"
 
 afterEach(unmountApp)
 
@@ -36,7 +36,13 @@ const thread = {
 }
 const QUESTION = "Các bài nói gì về cầu Rồng?"
 const box = ".composer textarea"
-const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+// Real-time waits run inside act so timer-driven updates are flushed (no act warnings).
+const wait = async (ms: number) => {
+  const { act } = await import("react")
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, ms))
+  })
+}
 
 describe("/chat — first question", () => {
   test("the composer is there at once; rendering, focusing and typing create nothing", async () => {
@@ -103,6 +109,58 @@ describe("/chat — first question", () => {
     expect(document.querySelector<HTMLTextAreaElement>(box)?.value).toBe(QUESTION)
     expect(window.location.pathname).toBe("/chat")
   }, 10_000)
+
+  test("an unconfirmed create is retried with the same Idempotency-Key", async () => {
+    const keys: (string | null)[] = []
+    mountApp("/chat", {
+      ...taxonomy,
+      "GET /api/v1/conversations": emptyList,
+      "POST /api/v1/conversations": ({ init, call }) => {
+        keys.push(new Headers(init.headers).get("Idempotency-Key"))
+        if (call === 1) throw new TypeError("Failed to fetch")
+        return json(conversation(), 201)
+      },
+      [`POST /api/v1/conversations/${CONVERSATION}/runs`]: () => json(accepted(RUN_1), 202),
+      ...thread,
+    })
+    await settle()
+    await typeInto(box, QUESTION)
+    await click(byText("button", "Gửi"))
+    expect(text()).toContain("Gửi lại an toàn")
+    expect(window.location.pathname).toBe("/chat")
+    await click(byText("button", "Gửi"))
+    expect(keys).toHaveLength(2)
+    expect(keys[0]).not.toBeNull()
+    expect(keys[1]).toBe(keys[0])
+    expect(window.location.pathname).toBe(`/chat/${CONVERSATION}`)
+  })
+
+  test("a changed question or a new intent uses a new Idempotency-Key", async () => {
+    const keys: (string | null)[] = []
+    mountApp("/chat", {
+      ...taxonomy,
+      "GET /api/v1/conversations": emptyList,
+      "POST /api/v1/conversations": ({ init, call }) => {
+        keys.push(new Headers(init.headers).get("Idempotency-Key"))
+        if (call === 1) throw new TypeError("Failed to fetch")
+        return json(conversation(), 201)
+      },
+      [`POST /api/v1/conversations/${CONVERSATION}/runs`]: () => json(accepted(RUN_1), 202),
+      ...thread,
+    })
+    await settle()
+    await typeInto(box, QUESTION)
+    await click(byText("button", "Gửi"))
+    await typeInto(box, `${QUESTION} Ở Đà Nẵng?`)
+    await click(byText("button", "Gửi"))
+    expect(window.location.pathname).toBe(`/chat/${CONVERSATION}`)
+    await go("/chat")
+    await typeInto(box, "Câu hỏi khác hẳn?")
+    await click(byText("button", "Gửi"))
+    expect(keys).toHaveLength(3)
+    expect(new Set(keys).size).toBe(3)
+    expect(keys.every((key) => key !== null)).toBe(true)
+  })
 
   test("created, then the submit fails: retries reuse the conversation and the key", async () => {
     const keys: (string | null)[] = []

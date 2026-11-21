@@ -68,7 +68,7 @@ def _reject(draft: EnrichmentDraft, content: str = CONTENT) -> FailureCode:
 
 
 def test_unsupported_taxonomy_is_typed_failure() -> None:
-    draft = grounded_draft(CONTENT).model_copy(update={"topics": ("sports",)})
+    draft = grounded_draft(CONTENT).model_copy(update={"topics": ("astrology",)})
     assert _reject(draft) is FailureCode.UNSUPPORTED_TAXONOMY
     bad_type = grounded_draft(CONTENT).model_copy(update={"content_type": "blog"})
     assert _reject(bad_type) is FailureCode.UNSUPPORTED_TAXONOMY

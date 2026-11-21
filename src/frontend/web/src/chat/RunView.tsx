@@ -1,7 +1,10 @@
 import type { Citation, Run } from "../api/chat"
+import { isTerminal as isTerminalStatus } from "../api/chat"
 import { FailureCallout, FixtureBadge } from "../app/ui"
 import { formatDateTime } from "../lib/dates"
 import { runFailureMessage } from "../lib/messages"
+import { Link } from "../lib/router"
+import { LeadImage } from "../news/LeadImage"
 import type { RunEntry } from "./thread"
 
 type Props = {
@@ -13,6 +16,11 @@ type Props = {
   readonly onReload: (runId: string) => void
   readonly onNewConversation: (() => void) | null
   readonly canAskAgain: boolean
+}
+
+const STATUS_COPY: Readonly<Record<string, string>> = {
+  queued: "đang chờ xử lý",
+  running: "đang xử lý",
 }
 
 const ABSTENTION_COPY: Readonly<Record<string, string>> = {
@@ -46,11 +54,24 @@ const TurnBody = ({
   canAskAgain,
 }: Props) => {
   const run = entry.run
+  const sync = entry.sync
+  if (sync.status === "unavailable" && (run === null || !isTerminalStatus(run.status))) {
+    // Gone or owned by another session: no spinner, a way back instead.
+    return (
+      <FailureCallout failure={sync.failure} heading="h3">
+        <p>
+          <Link className="link" to="/chat">
+            Quay lại danh sách hội thoại
+          </Link>
+        </p>
+      </FailureCallout>
+    )
+  }
   if (run === null) {
-    if (entry.loadFailure !== null) {
+    if (sync.status === "unconfirmed" && sync.failure !== null) {
       return (
         <FailureCallout
-          failure={entry.loadFailure}
+          failure={sync.failure}
           onRetry={() => onReload(entry.runId)}
           retryLabel="Tải lại lượt hỏi"
           heading="h3"
@@ -63,6 +84,23 @@ const TurnBody = ({
   switch (run.status) {
     case "queued":
     case "running":
+      if (sync.status === "unconfirmed") {
+        // The client stopped following; the server may have finished meanwhile.
+        return (
+          <div className="callout callout-warning" role="status">
+            <h3>Chưa xác nhận trạng thái mới nhất</h3>
+            <p>
+              EventLens đã ngừng tự cập nhật lượt hỏi này. Máy chủ có thể vẫn đang xử lý hoặc đã
+              xong; trạng thái cuối nhận được: {STATUS_COPY[run.status]}.
+            </p>
+            <div className="callout-actions">
+              <button className="btn btn-small" type="button" onClick={() => onReload(run.run_id)}>
+                Kiểm tra lại
+              </button>
+            </div>
+          </div>
+        )
+      }
       return (
         <div className="turn-progress" role="status">
           <span className="loading-dot" aria-hidden="true" />
@@ -77,6 +115,11 @@ const TurnBody = ({
             <button className="btn btn-small" type="button" onClick={() => onCancel(run.run_id)}>
               Hủy
             </button>
+          )}
+          {sync.failure === null ? null : (
+            <p className="field-note turn-sync-note">
+              Chưa cập nhật được trạng thái — đang thử lại…
+            </p>
           )}
         </div>
       )
@@ -116,7 +159,7 @@ const TurnBody = ({
 }
 
 const AnswerMeta = ({ run }: { readonly run: Run }) =>
-  run.answer === null ? null : (
+  run.answer === null || run.answer.mode === "conversation" ? null : (
     <p className="answer-meta">
       {run.answer.mode === "fixture" ? <FixtureBadge /> : null}
       <span>Nguồn truy xuất lúc {formatDateTime(run.answer.retrieved_at)}</span>
@@ -127,7 +170,8 @@ const Abstained = ({ run }: { readonly run: Run }) => (
   <div className="callout callout-info">
     <h3>Không đủ nguồn để trả lời</h3>
     <p>
-      {ABSTENTION_COPY[run.abstention_reason ?? ""] ??
+      {run.answer?.answer ||
+        ABSTENTION_COPY[run.abstention_reason ?? ""] ||
         "Hệ thống không trả lời vì không có nguồn đủ căn cứ trong phạm vi hội thoại."}
     </p>
     {run.answer !== null && run.answer.uncertainties.length > 0 ? (
@@ -159,6 +203,9 @@ const Answer = ({
     <div className="answer">
       <p className="turn-label">EventLens trả lời</p>
       <AnswerMeta run={run} />
+      {answer.mode === "news_feed" && answer.claims.length > 0 ? (
+        <p className="answer-text">{answer.answer}</p>
+      ) : null}
       {answer.claims.length > 0 ? (
         <ol className="claims">
           {answer.claims.map((claim) => {
@@ -169,7 +216,13 @@ const Answer = ({
             return (
               <li key={claim.claim_id} className="claim">
                 <p>
-                  {claim.text}{" "}
+                  {answer.mode === "news_feed" ? (
+                    <Link className="link" to={`/articles/${claim.claim_id}`}>
+                      {claim.text}
+                    </Link>
+                  ) : (
+                    claim.text
+                  )}{" "}
                   {cites.map((citation) => (
                     <button
                       key={citation.citation_id}
@@ -215,6 +268,7 @@ const Answer = ({
                 onClick={(event) => onCite(run.run_id, citation, event.currentTarget)}
               >
                 <span className="source-num">{numbering.get(citation.citation_id)}</span>
+                <LeadImage url={citation.lead_image_url} variant="thumb" />
                 <span className="source-item-text">
                   <span className="source-item-title">{citation.source_title}</span>
                   <span className="source-item-meta">

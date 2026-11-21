@@ -218,6 +218,9 @@ ALEMBIC_RESOURCES = (
     "backend/rag/infra/postgres/revisions/versions/rag_0002_source_versions.py",
     "backend/rag/infra/postgres/revisions/versions/rag_0003_search_platform.py",
     "backend/rag/infra/postgres/revisions/versions/rag_0004_news_backend.py",
+    "backend/rag/infra/postgres/revisions/versions/rag_0005_review_remediation.py",
+    "backend/rag/infra/postgres/revisions/versions/rag_0006_lead_images.py",
+    "backend/rag/infra/postgres/revisions/versions/rag_0007_topic_classifier.py",
     "backend/rag/infra/postgres/expected_schema.json",
 )
 
@@ -273,7 +276,7 @@ def test_wheel_runs_alembic_migrate_outside_checkout(
 
     # Then: every packaged revision applied, then a no-op.
     assert [run.returncode for run in runs] == [0, 0], runs[0].stderr
-    assert all("alembic rag_0004_news_backend" in run.stdout for run in runs)
+    assert all("alembic rag_0007_topic_classifier" in run.stdout for run in runs)
     with psycopg.connect(scoped_url) as connection:
         version = connection.execute(
             "SELECT version_num FROM alembic_version"
@@ -281,5 +284,5 @@ def test_wheel_runs_alembic_migrate_outside_checkout(
         ledger = connection.execute(
             "SELECT count(*) FROM rag_schema_migrations"
         ).fetchone()
-    assert version == [("rag_0004_news_backend",)]
+    assert version == [("rag_0007_topic_classifier",)]
     assert ledger == (7,)

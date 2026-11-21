@@ -26,6 +26,7 @@ class PersistOutcome:
     revision_inserted: bool
     provenance_inserted: bool
     current: bool
+    image_inserted: bool = False
 
 
 class SourceVersionStore(Protocol):
@@ -35,6 +36,12 @@ class SourceVersionStore(Protocol):
         self, items: Sequence[tuple[ArticleDocument, SourceProvenance]]
     ) -> tuple[PersistOutcome, ...]:
         """Persist every pair in ONE transaction; any conflict writes nothing."""
+        ...
+
+    def articles_from_exports(
+        self, export_ids: tuple[str, ...], article_ids: tuple[UUID, ...]
+    ) -> tuple[UUID, ...]:
+        """Which of ``article_ids`` already have a version from ``export_ids``."""
         ...
 
     def provenance_for(

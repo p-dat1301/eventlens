@@ -1,6 +1,7 @@
-import re
+import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from typing import cast
 
 import psycopg
 import pytest
@@ -116,11 +117,9 @@ def test_cli_rebuild_publishes_fixture_corpus_then_reuses_it(database_url: str) 
     second = runner.invoke(app, ["rebuild", *url])
     assert loaded.exit_code == first.exit_code == second.exit_code == 0
     assert "persisted 30 fixture articles" in loaded.output
-    reused = re.search(
-        r"published (\d+) current articles \((\d+) reused", second.output
-    )
-    assert reused is not None
-    assert reused.group(1) == reused.group(2)
+    report = cast("dict[str, object]", json.loads(second.output.splitlines()[-1]))
+    assert report["embedding_model"] == "fixture-embedding"
+    assert report["published"] == report["reused"] == report["staged"]
     with psycopg.connect(database_url) as connection:
         row = connection.execute(
             """SELECT count(DISTINCT article_id) FROM rag_current_vectors

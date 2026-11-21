@@ -42,7 +42,7 @@ typings/                   local LangGraph stubs
 | Context | Owns | Does not own |
 | --- | --- | --- |
 | `crud` | The crud-api process: `GET /health` and the public catalog API (`/api/v1/articles*`, facets, topics, locations, sources) over `ArticleCatalogPort` (`application/ports/article_catalog.py`, HTTP adapter `infra/rag_catalog_http.py`, wiring `composition.py`). Owns no article tables. | Anything RAG: no retrieval, briefing, LLM, RAG tables or RAG DB connection; filter semantics live in RAG only. |
-| `rag` | ArticleDocument storage and its PostgreSQL schema (Alembic `rag_0001`–`rag_0004`), the article catalog (filters, labels, gazetteer, `/internal/v1/catalog/*`), per-revision summaries (summarization workflow), durable work jobs, sessions, conversations and runs (`/api/v1/sessions|conversations|runs`), enrichment lifecycle, index generations, retrieval, the derived Elasticsearch search projection and its outbox, grounded synthesis, briefing API, source viewer, the rag-api and rag-worker processes. | CRUD resources; event extraction. |
+| `rag` | ArticleDocument storage and its PostgreSQL schema (Alembic `rag_0001`–`rag_0005`), the article catalog (filters, labels, gazetteer, `/internal/v1/catalog/*`), per-revision summaries (summarization workflow), durable work jobs, sessions, conversations and runs (`/api/v1/sessions|conversations|runs`), enrichment lifecycle, index generations, retrieval, the derived Elasticsearch search projection and its outbox, grounded synthesis, briefing API, source viewer, the rag-api and rag-worker processes. | CRUD resources; event extraction. |
 | `event_pipeline` | Local ArticleBundle → event proposal → gate → in-memory write vertical slice. | RAG storage or workflows. |
 | `shared.contracts` | Frozen cross-boundary models (`article.v1`, `event.v1`, `article_enrichment.v1`, …), `ArticleBundle`, semantic vectors. | Behavior of any context. |
 
@@ -250,7 +250,10 @@ re-run, on adopted historical databases, `docs/rag.md`) →
 `rag_0003_search_platform` (search generations, outbox, embedding cache;
 `docs/search-indexing.md`) → `rag_0004_news_backend` (topics, gazetteer,
 article labels, work jobs + summary trigger/backfill, summaries, sessions,
-conversations, runs, citations; additive, `docs/news-backend.md`).
+conversations, runs, citations; additive, `docs/news-backend.md`) →
+`rag_0005_review_remediation` (summary `usage_status`/`reported_model`/
+`model_match` with CHECKs, `rag_conversation_creations` for create
+idempotency; additive, older rows keep `NULL` = not recorded).
 `src/backend/rag/infra/postgres/migrations/001…007_*.sql` is kept byte-for-byte as
 audit history; the ledger (`rag_schema_migrations`, SHA-256 of each script)
 sees no checksum change. Resources load via `importlib.resources`, so revisions,

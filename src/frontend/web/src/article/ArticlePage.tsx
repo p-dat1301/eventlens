@@ -11,6 +11,7 @@ import { usePrefersReducedMotion } from "../lib/hooks"
 import { describeFailure } from "../lib/messages"
 import { Link, originOf, useDocumentTitle, useLocation, useScrollRestoration } from "../lib/router"
 import { hostOf, safeExternalUrl } from "../lib/safe-url"
+import { LeadImage } from "../news/LeadImage"
 import { ReadingProgress } from "./ReadingProgress"
 import { isFixtureGenerator, type SummaryState, useArticleSummary } from "./summary"
 
@@ -185,6 +186,7 @@ export const ArticlePage = ({ articleId }: { readonly articleId: string }) => {
             )}
           </p>
           <LabelRow detail={detail.detail} />
+          <LeadImage url={article.lead_image_url} variant="hero" credit={article.source.name} />
           <div className="article-actions">
             <Link className="btn btn-accent btn-small" to={askHref}>
               Hỏi về bài này

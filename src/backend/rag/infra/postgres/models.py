@@ -410,3 +410,34 @@ class SourceVersionRow(Base):
         ),
         Index("rag_source_versions_revision", "article_id", "content_hash"),
     )
+
+
+_HTTPS_URL = "'^https://[^[:space:]]+$'::text"
+_LEAD_IMAGE_URL_CHECK = (
+    f"lead_image_url ~ {_HTTPS_URL} AND char_length(lead_image_url) <= 2048"
+)
+
+
+class SourceVersionImageRow(Base):
+    """Lead image URL of one upstream version (revision 0006), immutable."""
+
+    __tablename__: str = "rag_source_version_images"
+
+    article_version_id: Mapped[UUID] = mapped_column(
+        _uuid(),
+        ForeignKey("rag_source_versions.article_version_id"),
+        primary_key=True,
+    )
+    lead_image_url: Mapped[str] = mapped_column(Text)
+    export_id: Mapped[str] = mapped_column(Text)
+    recorded_at: Mapped[datetime] = mapped_column(_tz(), server_default=_CLOCK)
+
+    __table_args__: tuple[object, ...] = (
+        CheckConstraint(
+            _LEAD_IMAGE_URL_CHECK,
+            name="rag_source_version_images_url_ck",
+        ),
+        CheckConstraint(
+            "export_id <> ''::text", name="rag_source_version_images_export_ck"
+        ),
+    )

@@ -2,7 +2,7 @@ import { act, StrictMode } from "react"
 import { createRoot, type Root } from "react-dom/client"
 
 import { App } from "../App"
-import { createServices } from "../app/services"
+import { createServices, type PollEnvironment } from "../app/services"
 import { resetPendingMemory } from "../chat/pending"
 import { clearFeedCache } from "../news/feed"
 import { resetTaxonomyCache } from "../news/taxonomy"
@@ -13,7 +13,7 @@ let root: Root | null = null
 export const mountApp = (
   path: string,
   routes: Parameters<typeof routedFetch>[0],
-  options: { readonly strict?: boolean } = {},
+  options: { readonly strict?: boolean; readonly poll?: PollEnvironment } = {},
 ) => {
   const routed = routedFetch(routes)
   clearFeedCache()
@@ -22,7 +22,7 @@ export const mountApp = (
   const container = document.createElement("div")
   document.body.append(container)
   root = createRoot(container)
-  const services = createServices({ fetch: routed.fetch })
+  const services = createServices({ fetch: routed.fetch, poll: options.poll ?? {} })
   const app = <App services={services} />
   act(() => root?.render(options.strict ? <StrictMode>{app}</StrictMode> : app))
   return routed

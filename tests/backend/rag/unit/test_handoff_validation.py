@@ -9,8 +9,12 @@ import pytest
 
 from backend.rag.application.handoff_validation import Finding, validate_handoff
 from backend.rag.domain.article_ingest import IngestClock
-from backend.rag.domain.handoff import document_from_handoff, provenance_of
-from handoff_support import batch, record
+from backend.rag.domain.handoff import (
+    document_from_handoff,
+    lead_image_of,
+    provenance_of,
+)
+from handoff_support import batch, batch_v2, record, record_v2
 
 
 def codes(findings: Sequence[Finding]) -> list[str]:
@@ -202,3 +206,64 @@ def test_quality_status_outside_selection_is_rejected(status: str) -> None:
 
     assert "quality_status_outside_selection" in codes(report.errors)
     assert isinstance(report.records[0].article_id, UUID)
+
+
+def test_v2_batch_passes_and_maps_the_image_to_provenance() -> None:
+    first, second = record_v2(), record_v2(lead_image_url=None)
+    articles, manifest = batch_v2([first, second])
+
+    report = validate_handoff(articles, manifest)
+
+    assert report.ok, report.errors
+    assert report.schema_version == "eventlens-rag-handoff-v2"
+    assert report.exclude_export_ids == ("earlier-batch",)
+    assert report.counts["lead_image_counts"] == {"missing": 1, "present": 1}
+    clock = IngestClock(
+        ingested_at=datetime(2026, 11, 15, tzinfo=UTC),
+        processed_at=datetime(2026, 11, 15, tzinfo=UTC),
+    )
+    provenance = [
+        provenance_of(item, document_from_handoff(item, clock), "unit-batch")
+        for item in report.records
+    ]
+    assert [p.lead_image_url for p in provenance] == [first["lead_image_url"], None]
+
+
+def test_v1_batch_keeps_working_and_never_declares_an_image() -> None:
+    articles, manifest = batch([record()])
+
+    report = validate_handoff(articles, manifest)
+
+    assert report.ok, report.errors
+    assert report.schema_version == "eventlens-rag-handoff-v1"
+    assert "lead_image_counts" not in report.counts
+    assert lead_image_of(report.records[0]) is None
+
+
+def test_image_field_must_match_the_schema_version() -> None:
+    v1_with_image = validate_handoff(*batch([record_v2()]))
+    v2_without_field = validate_handoff(*batch_v2([record()]))
+
+    assert "schema" in codes(v1_with_image.errors)
+    assert "lead_image_url:missing" in "".join(
+        item.detail for item in v2_without_field.errors
+    )
+
+
+def test_v2_image_counts_scheme_and_self_exclusion_are_checked() -> None:
+    plain = record_v2(lead_image_url="http://cdn.example.vn/a.jpg")
+    long = record_v2(lead_image_url="https://cdn.example.vn/" + "a" * 2040)
+    articles, manifest = batch_v2(
+        [plain, long, record_v2()],
+        lead_image_url_count=1,
+        missing_lead_image_url_count=1,
+        export_id="earlier-batch",
+    )
+
+    report = validate_handoff(articles, manifest)
+
+    found = codes(report.errors)
+    assert {"lead_image_not_https", "lead_image_url_too_long"} <= set(found)
+    assert "export_excludes_itself" in found
+    details = {f.detail for f in report.errors if f.code == "manifest_count_mismatch"}
+    assert {"lead_image_url_count", "missing_lead_image_url_count"} <= details

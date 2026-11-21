@@ -12,7 +12,10 @@ from collections.abc import Callable
 from uuid import UUID
 
 from backend.rag.application.ports.synthesis import SynthesisRequest
-from backend.rag.application.synthesis_policies import bundled_synthesis_policy
+from backend.rag.application.synthesis_policies import (
+    bundled_synthesis_policy,
+    bundled_synthesis_policy_sha256,
+)
 from backend.rag.application.use_cases.briefing import BriefingOutcome
 from backend.rag.application.use_cases.retrieve import bundled_retrieval_policy
 from backend.rag.composition import BriefingRuntime, compose_briefing
@@ -254,6 +257,10 @@ def evaluate(
             **corpus_versions(corpus.root),
             "retrieval_policy": bundled_retrieval_policy().policy_id,
             "synthesis_policy": bundled_synthesis_policy().policy_id,
+            # Policy ID alone is not a configuration identity: record the
+            # prompt and the exact artifact bytes so reports compare safely.
+            "synthesis_prompt_version": bundled_synthesis_policy().prompt_version,
+            "synthesis_policy_sha256": bundled_synthesis_policy_sha256(),
             "chat_model": safety["eval_model_identity"],
             "tokenizer": TOKENIZER,
             "enricher": f"{enricher.model_version}/{enricher.prompt_version}",

@@ -15,6 +15,7 @@ from backend.rag.domain.summary import (
     SummaryProviderError,
     SummarySource,
 )
+from backend.rag.domain.synthesis import ProviderUsage, UsageStatus
 from backend.rag.domain.work_jobs import JobKind
 from backend.rag.infra.llm.openai_synthesis import (
     TransportConnectionError,
@@ -84,7 +85,8 @@ def test_only_the_revision_fields_are_sent_and_usage_is_read() -> None:
     messages = cast("list[dict[str, str]]", payload["messages"])
     user = cast("dict[str, object]", json.loads(messages[-1]["content"]))
     assert set(user) == {"title", "source_name", "published_at", "content"}
-    assert response.usage == {"input_tokens": 7, "output_tokens": 3}
+    assert response.usage == ProviderUsage(input_tokens=7, output_tokens=3)
+    assert response.usage_status is UsageStatus.REPORTED
     assert adapter.identity.prompt_version == "openai-summary-prompt.v1"
 
 

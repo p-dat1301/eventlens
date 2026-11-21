@@ -10,6 +10,12 @@
 #                                      then `eventlens-rag rebuild` (chunks; fake embeddings)
 #   scripts/news/demo.sh mode none     AI unavailable (default)
 #   scripts/news/demo.sh mode fixture  explicit simulated AI (answers/summaries labelled fixture)
+#   scripts/news/demo.sh mode live     OpenAI gpt-4o answers + text-embedding-3-small vectors
+#                                      (docker/news-live.compose.yaml; key file mounted as a
+#                                      secret into rag-worker/tools only; summaries stay off
+#                                      unless NEWS_DEMO_LIVE_SUMMARY=live). Then run `import`
+#                                      or `reindex` so chunks carry live vectors.
+#   scripts/news/demo.sh reindex       eventlens-rag rebuild in the tools container
 #   scripts/news/demo.sh stop|start|restart|status|logs [service]
 #   scripts/news/demo.sh rebuild       rebuild images (after code changes) and restart
 set -eu
@@ -17,6 +23,7 @@ set -eu
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 ENV_FILE="$ROOT/.private/news-demo.env"
 COMPOSE_FILE="$ROOT/docker/news-demo.compose.yaml"
+LIVE_FILE="$ROOT/docker/news-live.compose.yaml"
 
 secret() { python3 -c 'import secrets; print(secrets.token_urlsafe(48))'; }
 
@@ -36,15 +43,21 @@ ensure_env() {
     fi
 }
 
-dc() { docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" "$@"; }
-
 env_value() { sed -n "s/^$1=//p" "$ENV_FILE" | tail -n 1; }
+
+dc() {
+    if [ "$(env_value NEWS_DEMO_AI_MODE)" = live ]; then
+        docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" -f "$LIVE_FILE" "$@"
+    else
+        docker compose --env-file "$ENV_FILE" -f "$COMPOSE_FILE" "$@"
+    fi
+}
 
 set_mode() {
     case "$1" in
-    none | fixture) ;;
+    none | fixture | live) ;;
     *)
-        echo "mode must be none or fixture" >&2
+        echo "mode must be none, fixture or live" >&2
         exit 2
         ;;
     esac
@@ -52,7 +65,7 @@ set_mode() {
     grep -v '^NEWS_DEMO_AI_MODE=' "$ENV_FILE" >"$tmp"
     echo "NEWS_DEMO_AI_MODE=$1" >>"$tmp"
     mv "$tmp" "$ENV_FILE"
-    dc up --detach --wait rag-api rag-worker
+    dc up --detach --wait --force-recreate rag-api rag-worker
     echo "AI mode: $1"
 }
 
@@ -100,10 +113,11 @@ import)
     EVENTLENS_RAG_EVAL_DATABASE_URL="postgresql://eventlens_demo:$pass@127.0.0.1:${NEWS_DEMO_PG_PORT:-55442}/eventlens_news_eval" \
         "$ROOT/.venv/bin/eventlens-rag" handoff-import \
         --articles "$dir/articles.jsonl" --manifest "$dir/manifest.json"
-    # Retrieval chunks for chat: fake embeddings (vector branch meaningless), lexical real.
+    # Retrieval chunks for chat: fake vectors unless mode live (OpenAI embeddings).
     dc run --rm tools eventlens-rag rebuild
     ;;
-mode) set_mode "${2:?none|fixture}" ;;
+reindex) dc run --rm tools eventlens-rag rebuild ;;
+mode) set_mode "${2:?none|fixture|live}" ;;
 start)
     dc up --detach rag-api crud-api rag-worker web
     urls
@@ -122,7 +136,7 @@ logs)
     dc logs --tail 100 "$@"
     ;;
 *)
-    echo "usage: $0 up|import|mode none|fixture|start|stop|restart|status|logs|rebuild" >&2
+    echo "usage: $0 up|import|reindex|mode none|fixture|live|start|stop|restart|status|logs|rebuild" >&2
     exit 2
     ;;
 esac

@@ -166,7 +166,15 @@ def _is_count(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
-def _usage(body: Mapping[str, object]) -> tuple[ProviderUsage | None, UsageStatus]:
+def parse_provider_usage(
+    body: Mapping[str, object],
+) -> tuple[ProviderUsage | None, UsageStatus]:
+    """OpenAI-style ``usage`` -> strict non-negative counts, or why not.
+
+    ``missing``: no ``usage`` (or ``null``); ``invalid``: wrong structure, a
+    missing/negative/boolean/float/string count, or an inconsistent
+    ``total_tokens``. No numbers are returned unless ``reported``.
+    """
     raw = body.get("usage")
     if raw is None:
         return None, UsageStatus.MISSING
@@ -240,7 +248,7 @@ def _parse(response: TransportResponse, accepted_models: frozenset[str]) -> _Par
     if reported is not None and reported not in accepted_models:
         raise _Failure(ProviderFailureCode.MODEL_MISMATCH)
     content = _content(body)
-    usage, status = _usage(body)
+    usage, status = parse_provider_usage(body)
     return _Parsed(content, usage, status, reported)
 
 

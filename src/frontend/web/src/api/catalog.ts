@@ -27,6 +27,8 @@ export const ArticleCardSchema = z.strictObject({
   locations: z.array(LocationLabel),
   summary_preview: z.string().nullable(),
   processing_status: z.strictObject({ metadata: Status, summary: Status }),
+  // Publisher CDN URL of the upstream version's lead image (URL only).
+  lead_image_url: z.string().nullable(),
 })
 
 export const ArticleListSchema = z.strictObject({
@@ -61,7 +63,7 @@ export const ArticleFacetsSchema = z.strictObject({
 const LabelProvenance = z.strictObject({
   kind: z.enum(["topic", "location"]),
   id: z.string(),
-  provenance: z.enum(["enrichment", "manual"]),
+  provenance: z.enum(["enrichment", "manual", "classifier"]),
   model_version: z.string().nullable(),
   confidence: z.number().nullable(),
   match_method: z.string(),

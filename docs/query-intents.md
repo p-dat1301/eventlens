@@ -64,6 +64,18 @@ shows a gain.
 Not built (by design): free agentic loops, LLM-based intent classification,
 tool calls outside the fixed node list.
 
+## General news requests in chat
+
+In a conversation about the whole catalog, a broad request such as “tin mới
+nhất” returns up to five articles sorted by publisher time. “Hôm nay có tin gì
+mới?” filters the list to the current day in `Asia/Ho_Chi_Minh`. An empty day
+reports the latest date available in the catalog. These turns read the catalog
+directly. In `answer.mode = "news_feed"`, each item uses its article UUID as
+`claim_id` so the UI can link to the article. Named subjects and follow-up
+turns continue through news retrieval. A question starting with “hôm nay”
+limits that retrieval to the local day and names the date when relevant
+evidence is unavailable.
+
 ## Intent freshness (opt-in tuning, `retrieval-tuning.v1`)
 
 The intent also gates an optional freshness term (`mode = "intent"` in a

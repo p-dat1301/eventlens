@@ -1,0 +1,24 @@
+# Topic-tagging overlay for docker/news-demo.compose.yaml: rag-worker runs the
+# tagging image and classifies new/updated revisions in its `serve` loop.
+# Fill the volume first: scripts/rag/topic-models-volume.sh <artifact-dir>.
+# Nothing is trusted unless NEWS_DEMO_TOPIC_TRUSTED names a model version, and
+# a non-production (e.g. silver-trained) artifact additionally needs
+# NEWS_DEMO_TOPIC_TRUST_SCOPE=eval, which is only for evaluation databases.
+services:
+  rag-worker:
+    build:
+      context: ..
+      dockerfile: docker/rag-worker-tagging.Dockerfile
+    image: eventlens-rag-worker-tagging:local
+    entrypoint: ["/app/.venv/bin/eventlens-rag-worker"]
+    command: ["serve"]
+    environment:
+      EVENTLENS_RAG_TRUSTED_TOPIC_CLASSIFIERS: ${NEWS_DEMO_TOPIC_TRUSTED:-}
+      EVENTLENS_RAG_TOPIC_TRUST_SCOPE: ${NEWS_DEMO_TOPIC_TRUST_SCOPE:-}
+    volumes:
+      - topic-models:/models:ro
+
+volumes:
+  topic-models:
+    external: true
+    name: ${NEWS_DEMO_TOPIC_MODELS_VOLUME:-eventlens-topic-models}

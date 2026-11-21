@@ -332,6 +332,8 @@ Conversation giữ **định nghĩa scope**, không giữ cố định toàn b�
 
 Response `ConversationOut.scope` được khai báo object mở trong OpenAPI; shape canonical thực tế có `type`, `filters` và `articles`. Scope_sha256 là digest định nghĩa, không phải token xác thực.
 
+Idempotency khi tạo (từ `rag_0005`): header tùy chọn `Idempotency-Key` (ASCII in được, 1–200), gắn với owner của session và hash chuẩn của scope + title. Cùng key + cùng body → trả lại đúng conversation đã tạo (`201`, header `Idempotent-Replayed: true`); cùng key + body khác → `409 idempotency_key_reused`; conversation của key đã bị xóa → `404 conversation_not_found` (reason `idempotency_key_conversation_deleted`), không tạo lại. Session mới là owner mới nên key cũ không chạm tới conversation của session cũ. Không gửi header → mỗi POST tạo mới như trước.
+
 Không có API đổi scope, sửa title hay GET conversation detail riêng. Đọc header conversation qua list hoặc messages. Muốn hỏi theo scope khác, tạo conversation mới.
 
 ### 5.3 Danh sách và lịch sử
@@ -382,7 +384,7 @@ Response có question, status/outcome, answer, citations, effective_scope, as_of
 
 Model/storage failure phải là failed, không biến thành “không có tin”. Poll theo terminal status, tránh request chồng; không có SSE/WebSocket hoặc stream token.
 
-Hội thoại ngắn có history policy `previous-question-concat.v1`: nếu câu hỏi tối đa 12 từ, retrieval có thể ghép câu hỏi user trước. Câu trả lời trước không trở thành evidence; đây chưa phải bộ nhớ hội thoại tổng quát bằng LLM.
+History policy `follow-up-signal.v3` xem tối đa 12 lượt người dùng gần nhất. Khi có tín hiệu tiếp nối như “còn …”, “vụ này”, “khi nào?”, truy vấn giữ tối đa ba câu hỏi cùng chủ đề, bỏ qua lời chào và cảm ơn, và dừng ở câu độc lập hoặc lệnh đổi chủ đề. GPT-4o trả lời câu hiện tại dựa trên đoạn tin truy xuất được. Lời chào hoặc cảm ơn đứng riêng trả về `answer.mode = "conversation"`, `retrieval_mode = "none"` và không gọi model.
 
 ### 5.6 Hủy, retry và worker recovery
 
@@ -617,7 +619,7 @@ manifest.json      HandoffManifest, kiểm checksum/count/provenance của batch
 
 `RAG_DATA_DIFFERENCES_AND_ERROR_RISKS.md` là tài liệu giải thích chất lượng/chênh lệch dữ liệu, không phải request body hoặc file bắt buộc mà importer tự parse.
 
-Handoff schema `eventlens-rag-handoff-v1` có bài, nguồn, thời gian, hash/parser/normalization, quality và identity upstream. Không bắt bên dữ liệu cung cấp embedding/chunk/summary/topic/location; đó là phần downstream. Toàn bộ field được liệt kê ở phụ lục 16.
+Handoff nhận `eventlens-rag-handoff-v1` và `eventlens-rag-handoff-v2`. Với mapper mới, dùng v2 để chuyển URL ảnh đại diện cùng bài, nguồn, thời gian, hash, phiên bản parser/normalizer, trạng thái chất lượng và UUID upstream. EventLens xử lý embedding, chia đoạn, tóm tắt, chủ đề và địa điểm. Xem [hướng dẫn và bộ mẫu](rag-data-handoff.md) và phụ lục 16.
 
 Importer:
 
@@ -650,7 +652,7 @@ SQLAlchemy nằm trong infra; Alembic quản lý schema. Chuyển sang SQLAlchem
 | Taxonomy | `rag_topics`, `rag_locations`, `rag_location_aliases` | Chủ đề/địa phương/alias |
 | Nhãn bài | `rag_article_labels`, `rag_label_syncs` | Nhãn theo revision, provenance và trạng thái sync |
 | Summary/queue | `rag_article_summaries`, `rag_work_jobs` | Summary và durable job summary/query_run |
-| Session/chat | `rag_sessions`, `rag_conversations`, `rag_query_runs`, `rag_messages`, `rag_run_citations` | Ownership, lịch sử, trạng thái run, evidence identity |
+| Session/chat | `rag_sessions`, `rag_conversations`, `rag_conversation_creations`, `rag_query_runs`, `rag_messages`, `rag_run_citations` | Ownership, idempotency tạo hội thoại, lịch sử, trạng thái run, evidence identity |
 | Schema | `alembic_version`, `rag_schema_migrations` | Revision Alembic và ledger lịch sử |
 
 Chain hiện có:
@@ -932,9 +934,13 @@ Thành công: HTTP 200: [ConversationListOut](#schema-conversationlistout).
 
 Body: [CreateConversationIn](#schema-createconversationin) — bắt buộc.
 
-Thành công: HTTP 201: [ConversationOut](#schema-conversationout).
+Thành công: HTTP 201: [ConversationOut](#schema-conversationout) (replay: cùng body, header `Idempotent-Replayed: true`).
 
-Không có path/query/header parameter được khai báo trong OpenAPI. Cookie/Bearer xem mục 3 và 5.
+| Tham số | Vị trí | Bắt buộc | Kiểu | Giới hạn/default |
+|---|---|---|---|---|
+| `Idempotency-Key` | header | Không | string | ASCII in được, độ dài 1–200 |
+
+Lỗi khai báo trong OpenAPI: 400, 401, 404, 409, 503 (`api_error.v1`). Cookie/Bearer xem mục 3 và 5.
 
 #### `DELETE /api/v1/conversations/{conversation_id}`
 
@@ -1197,6 +1203,7 @@ Field ngoài schema: bị từ chối.
 | `topics` | Có | array&lt;[TopicLabel](#schema-topiclabel)&gt; | — |
 | `upstream_version_id` | Có | string (uuid) hoặc null | — |
 | `url` | Có | string | — |
+| `lead_image_url` | Không | string (URL HTTPS) hoặc null | default `null`; ảnh đại diện của đúng `upstream_version_id` (chỉ URL CDN nhà báo, không proxy/lưu ảnh) |
 
 <a id="schema-articledetailv1"></a>
 
@@ -2119,6 +2126,22 @@ Field ngoài schema: bị từ chối.
 | `quality_status` | Có | array&lt;`"passed"` / `"warning"`&gt; | — |
 | `sampling` | Có | string | độ dài ≥ `1`; regex `"\\S"` |
 | `seed` | Có | string | độ dài ≥ `1`; regex `"\\S"` |
+
+<a id="schema-handoffmanifestv2"></a>
+
+### HandoffManifest v2 (`eventlens-rag-handoff-v2`)
+
+Giống v1, cộng thêm các field dưới. Mỗi bản ghi v2 **bắt buộc** có `lead_image_url` (URL HTTPS ≤ 2048 ký tự, hoặc `null`); bản ghi v1 không được có field này. Validator đếm lại số ảnh/thiếu ảnh và so với manifest; importer từ chối cả batch nếu có bài đã thuộc một export nằm trong `exclude_export_ids`.
+
+| Field | Bắt buộc | Kiểu / giá trị | Ràng buộc / default |
+|---|---|---|---|
+| `schema_version` | Có | `"eventlens-rag-handoff-v2"` | — |
+| `lead_image_url_count` | Có | integer | = số bản ghi có `lead_image_url` |
+| `missing_lead_image_url_count` | Có | integer | = số bản ghi `lead_image_url: null` |
+| `selection.exclude_export_ids` | Có | array&lt;string&gt; | không chứa chính `export_id` |
+| `selection.excluded_article_count` | Có | integer | giá trị ≥ `0` (ghi nhận, không đối chiếu được) |
+
+Ảnh được lưu theo `article_version_id` upstream trong `rag_source_version_images` (migration `rag_0006_lead_images`, chỉ insert, bất biến): import lặp không thêm dòng; version nhập qua v1 rồi gửi lại qua v2 được bổ sung ảnh; URL khác cho cùng version là xung đột và rollback cả batch; revision mới chỉ hiện ảnh của version của chính nó.
 
 <a id="schema-articlebundle"></a>
 

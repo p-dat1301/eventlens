@@ -101,7 +101,7 @@ def test_fixture_is_default_and_env_key_never_enables_live() -> None:
     assert decision.mode == "fixture"
     assert decision.endpoint is None
     assert decision.api_key is None
-    assert decision.policy_id == "provider-activation.fixture.v1"
+    assert decision.policy_id == "provider-activation.fixture.v2"
     assert registry.calls == []
 
 

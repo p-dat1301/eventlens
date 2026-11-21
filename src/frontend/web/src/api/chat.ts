@@ -77,6 +77,8 @@ export const CitationSchema = z.strictObject({
   source_url: z.string(),
   source_published_at: Timestamp.nullable(),
   source_ref_url: z.string(),
+  // Publisher lead image of the cited revision (URL only), or null.
+  lead_image_url: z.string().nullable(),
 })
 
 const AnswerSchema = z.strictObject({
@@ -263,9 +265,11 @@ export type ChatClient = {
     cursor: string | null,
     signal?: AbortSignal,
   ) => Promise<ApiResult<ConversationList>>
+  /** Same key + same scope/title replays the conversation the server created. */
   readonly createConversation: (
     scope: ScopeRequest,
     title: string | null,
+    idempotencyKey: string,
     signal?: AbortSignal,
   ) => Promise<ApiResult<Conversation>>
   readonly deleteConversation: (id: string, signal?: AbortSignal) => Promise<ApiResult<undefined>>
@@ -310,11 +314,12 @@ export const createChatClient = (http: HttpClient, session: SessionManager): Cha
           signal,
         }),
       ),
-    createConversation: (scope, title, signal) =>
+    createConversation: (scope, title, idempotencyKey, signal) =>
       authed(() =>
         http.request("/api/v1/conversations", ConversationSchema, {
           method: "POST",
           body: title === null ? { scope } : { scope, title },
+          headers: { "Idempotency-Key": idempotencyKey },
           signal,
         }),
       ),

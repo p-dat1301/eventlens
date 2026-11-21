@@ -120,7 +120,7 @@ def test_upgrade_keeps_data_backfills_jobs_and_downgrade_is_additive(
     )
     before = _counts(schema_0003, KEPT)
 
-    assert upgrade_head(schema_0003) == "rag_0004_news_backend"
+    assert upgrade_head(schema_0003) == "rag_0007_topic_classifier"
     after = _counts(schema_0003, KEPT)
     with psycopg.connect(schema_0003) as connection:
         jobs = connection.execute(PENDING_SUMMARIES).fetchone()
@@ -128,12 +128,12 @@ def test_upgrade_keeps_data_backfills_jobs_and_downgrade_is_additive(
 
     assert after == before
     assert jobs == (len(documents) - 1, len(documents) - 1)  # tombstone: no job
-    assert seeded == (11, 35)  # 11 topics; Việt Nam + 34 province-level units
+    assert seeded == (19, 35)  # topic-taxonomy.v2; Việt Nam + 34 province units
 
     _move(schema_0003, "downgrade", "rag_0003_search_platform")
     assert _counts(schema_0003, KEPT) == before
     assert not any(_exists(schema_0003, table) for table in NEW)
-    assert upgrade_head(schema_0003) == "rag_0004_news_backend"  # re-upgradable
+    assert upgrade_head(schema_0003) == "rag_0007_topic_classifier"  # re-upgradable
 
 
 def test_new_revision_trigger_schedules_exactly_one_summary_job(

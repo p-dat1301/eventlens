@@ -27,12 +27,14 @@ from pydantic import ValidationError
 from backend.rag.application.use_cases.enrichment import bundled_retry_policy
 from backend.rag.composition import (
     FIXTURE_CALLER,
+    TOPIC_CLASSIFIER_DIR_ENV,
     NewsConfigurationError,
     Provider,
     build_label_sync,
     build_run_executor,
     build_runtime,
     build_summary_runner,
+    build_topic_tagger,
     json_lines_telemetry,
     prepare_storage,
     summary_provider_configured,
@@ -146,7 +148,7 @@ def enrich_command(
 ) -> None:
     """Reconcile, then process at most --max-jobs eligible enrichment jobs."""
     _prepare(database_url)
-    runtime = build_runtime(database_url, provider)
+    runtime = _configured(lambda: build_runtime(database_url, provider, os.environ))
     try:
         report = runtime.runner(json_lines_telemetry(typer.echo)).run(max_jobs)
     except StorageUnavailableError as error:
@@ -191,6 +193,55 @@ def _guarded[T](work: Callable[[], T]) -> T:
         raise _unavailable(error) from error
     except StorageOperationError as error:
         raise _storage_failed(error) from error
+
+
+@app.command("tag")
+def tag_command(
+    database_url: DatabaseUrl,
+    max_articles: Annotated[
+        int, typer.Option("--max-articles", min=1, max=100_000)
+    ] = 1000,
+    batch: Annotated[int, typer.Option("--batch", min=1, max=512)] = 64,
+) -> None:
+    """Classify current revisions with the CPU topic classifier, then sync labels.
+
+    ``EVENTLENS_RAG_TOPIC_CLASSIFIER_DIR`` names the artifact; labels are
+    written only for model versions in ``EVENTLENS_RAG_TRUSTED_TOPIC_CLASSIFIERS``.
+    Low scores abstain (unclassified), never ``other``.
+    """
+    _prepare(database_url)
+    tagger = _configured(lambda: build_topic_tagger(database_url, os.environ))
+    use_case = tagger.use_case
+    started = time.perf_counter()
+    report = _guarded(lambda: use_case.execute(max_articles, batch))
+    identity = use_case.identity
+    typer.echo(
+        json.dumps(
+            {
+                "event": "topic_tagging_pass",
+                "classifier_id": identity.classifier_id,
+                "model_version": identity.model_version,
+                "input_version": identity.input_version,
+                "decision_version": identity.decision_version,
+                "taxonomy_version": identity.taxonomy_version,
+                "artifact_status": tagger.artifact_status,
+                "production": tagger.production,
+                "trusted": report.trusted,
+                "scored": report.scored,
+                "recorded": report.recorded,
+                "labeled": report.labeled,
+                "abstained": report.abstained,
+                "labels_removed": None
+                if report.labels is None
+                else report.labels.removed,
+                "labels_inserted": None
+                if report.labels is None
+                else report.labels.inserted,
+                "seconds": round(time.perf_counter() - started, 2),
+            },
+            sort_keys=True,
+        )
+    )
 
 
 @app.command("sync-labels")
@@ -284,8 +335,16 @@ def serve_command(  # noqa: C901, PLR0913, PLR0915, PLR0917 - pool loop
     idle_exit_seconds: Annotated[
         float, typer.Option("--idle-exit-seconds", min=0.0)
     ] = 0.0,
+    tag_seconds: Annotated[float, typer.Option("--tag-seconds", min=1.0)] = 10.0,
+    tag_batch: Annotated[int, typer.Option("--tag-batch", min=1, max=512)] = 64,
 ) -> None:
-    """Long-running worker: separate pools for chat runs and summaries.
+    """Long-running worker: separate pools for chat runs, summaries and tagging.
+
+    With ``EVENTLENS_RAG_TOPIC_CLASSIFIER_DIR`` set, a tagging pool classifies
+    every current revision that lacks a result for the artifact's identity:
+    new imports and updated articles (a new revision) are picked up on the
+    next poll, and a restart resumes from the database (results are durable
+    and idempotent). Labels follow only trusted model versions.
 
     Chat runs never wait behind summaries (separate claims and threads).
     Without a summary provider the summary pool is not started and jobs stay
@@ -303,6 +362,11 @@ def serve_command(  # noqa: C901, PLR0913, PLR0915, PLR0917 - pool loop
         else None
     )
     labels = build_label_sync(database_url, os.environ)
+    tagger = (
+        _configured(lambda: build_topic_tagger(database_url, os.environ))
+        if os.environ.get(TOPIC_CLASSIFIER_DIR_ENV, "").strip()
+        else None
+    )
     stop = threading.Event()
     activity = [time.monotonic()]
 
@@ -354,6 +418,31 @@ def serve_command(  # noqa: C901, PLR0913, PLR0915, PLR0917 - pool loop
 
         return step
 
+    def tag_step() -> bool:
+        assert tagger is not None  # noqa: S101
+        report = tagger.use_case.execute(tag_batch, tag_batch)
+        if report.scored or (
+            report.labels is not None
+            and (report.labels.removed or report.labels.inserted)
+        ):
+            log(
+                {
+                    "event": "topic_tagging",
+                    "model_version": report.model_version,
+                    "trusted": report.trusted,
+                    "scored": report.scored,
+                    "labeled": report.labeled,
+                    "abstained": report.abstained,
+                    "labels_inserted": None
+                    if report.labels is None
+                    else report.labels.inserted,
+                    "labels_removed": None
+                    if report.labels is None
+                    else report.labels.removed,
+                }
+            )
+        return report.scored > 0
+
     def label_step() -> bool:
         counts: dict[str, object] = dict(labels.execute().as_dict())
         log({"event": "label_sync"} | counts)
@@ -381,6 +470,8 @@ def serve_command(  # noqa: C901, PLR0913, PLR0915, PLR0917 - pool loop
     workers.append(
         PoolWorker(f"{base}-labels", label_step, stop, log, label_sync_seconds)
     )
+    if tagger is not None:
+        workers.append(PoolWorker(f"{base}-tags", tag_step, stop, log, tag_seconds))
     for worker in workers:
         worker.start()
     log(
@@ -388,6 +479,12 @@ def serve_command(  # noqa: C901, PLR0913, PLR0915, PLR0917 - pool loop
             "event": "worker_started",
             "query_workers": query_workers,
             "summary_workers": 0 if summaries is None else summary_workers,
+            "topic_classifier": None
+            if tagger is None
+            else tagger.use_case.identity.model_version,
+            "topic_classifier_status": None
+            if tagger is None
+            else tagger.artifact_status,
         }
     )
     exit_code = 0

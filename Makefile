@@ -1,4 +1,4 @@
-.PHONY: search-bench news-openapi news-smoke rag-worker-serve sync test lint typecheck build check up infra down web crud-api rag-api rag-worker validate-fixture rag-db-create rag-migrate rag-load-fixtures rag-rebuild rag-db-test rag-adopt-smoke rag-preflight rag-adopt gate-g1 enrichment-eval rag-eval search-eval-up search-eval search-eval-down search-index-test search-index-rebuild search-index-reconcile search-index-health web-browser-test gate-g3
+.PHONY: search-bench news-openapi news-e2e news-smoke rag-worker-serve sync test lint typecheck build check up infra down web crud-api rag-api rag-worker validate-fixture rag-db-create rag-migrate rag-load-fixtures rag-rebuild rag-db-test rag-adopt-smoke rag-preflight rag-adopt gate-g1 enrichment-eval rag-eval search-eval-up search-eval search-eval-down search-index-test search-index-rebuild search-index-reconcile search-index-health web-browser-test gate-g3
 
 # Local RAG index lives in its own database on the Compose server. The legacy
 # `eventlens` database holds untracked pre-ledger RAG tables and is never targeted.
@@ -81,6 +81,12 @@ rag-worker-serve:
 
 news-openapi:
 	uv run python scripts/news/export_openapi.py --output docs/openapi
+
+# Browser E2E on a disposable stack built from the checkout, AI none then
+# fixture (scripts/news/e2e.sh); fails on any failure or skip, always cleans up.
+news-e2e:
+	sh scripts/news/e2e.sh none
+	sh scripts/news/e2e.sh fixture
 
 NEWS_SMOKE_REPORT ?= .omo/evidence/news-backend/final-gates/api-smoke.json
 news-smoke:

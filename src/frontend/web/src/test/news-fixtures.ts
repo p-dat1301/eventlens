@@ -24,6 +24,7 @@ export const card = (id = ARTICLE_A, overrides: Record<string, unknown> = {}) =>
   topics: [],
   locations: [],
   summary_preview: null,
+  lead_image_url: null,
   processing_status: { metadata: "unavailable", summary: "pending" },
   ...overrides,
 })
@@ -172,6 +173,7 @@ export const citation = (runId = RUN_1) => ({
   source_url: "https://bao-mau.example/bai",
   source_published_at: "2026-10-29T03:00:00Z",
   source_ref_url: `/api/v1/runs/${runId}/citations/${CITATION}/source-ref`,
+  lead_image_url: null,
 })
 
 export const run = (status: string, overrides: Record<string, unknown> = {}) => {

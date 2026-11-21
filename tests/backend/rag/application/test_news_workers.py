@@ -160,6 +160,7 @@ def test_answered_run_records_effective_scope_and_versions() -> None:
     done = runs.completions[run_id]
     assert runs.status[run_id] == "completed"
     assert done.outcome.value == "answered"
+    assert done.effective_scope is not None
     assert done.effective_scope["type"] == "all"
     assert done.source_versions
     assert all(

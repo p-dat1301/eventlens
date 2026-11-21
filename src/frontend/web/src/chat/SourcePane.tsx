@@ -5,6 +5,7 @@ import { FailureCallout, LoadingLine } from "../app/ui"
 import { codePoints } from "../lib/code-points"
 import { formatDateTime } from "../lib/dates"
 import { hostOf, safeExternalUrl } from "../lib/safe-url"
+import { LeadImage } from "../news/LeadImage"
 import type { ViewerState } from "./citations"
 
 type Props = {
@@ -76,7 +77,16 @@ export const SourcePane = ({ state, onClose, modal }: Props) => {
             <StoredExcerpt state={state} />
           </>
         ) : null}
-        {state.status === "open" ? <SourceText source={state.source} /> : null}
+        {state.status === "open" ? (
+          <>
+            <LeadImage
+              url={state.citation.lead_image_url}
+              variant="hero"
+              credit={state.citation.source_name}
+            />
+            <SourceText source={state.source} />
+          </>
+        ) : null}
       </div>
     </div>
   )

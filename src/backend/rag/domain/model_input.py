@@ -20,7 +20,7 @@ from backend.rag.domain.retrieval import RetrievedArticle, RetrievedSpan
 from backend.rag.domain.synthesis_draft import DRAFT_SCHEMA_VERSION, draft_json_schema
 
 SERIALIZATION: Final = "synthesis-input-json.v1"
-SYNTHESIS_PROMPT_VERSION: Final = "synthesis-prompt.v1"
+SYNTHESIS_PROMPT_VERSION: Final = "synthesis-prompt.v2"
 RESPONSE_FORMAT_NAME: Final = "synthesis_draft"
 
 SYNTHESIS_INSTRUCTIONS: Final = (
@@ -35,7 +35,15 @@ SYNTHESIS_INSTRUCTIONS: Final = (
     "answer the question, return evidence_status insufficient with no claims "
     "and an insufficient_evidence reason code. Event times must come from span "
     "text, never from publication time; unresolved relative times stay "
-    "unknown. Return only the JSON object required by the response schema."
+    "unknown. temporal_claim is null unless the claim states when something "
+    "happened. For a written date or clock time set value_state known, "
+    "start_at (and end_at for a range) in UTC ISO 8601, and leave "
+    "relative_expression, reference_at and timezone_basis null. Only for a "
+    "relative time with an explicit reference moment in the spans set "
+    "relative_expression to that phrase, reference_at to the moment in UTC and "
+    "timezone_basis UTC; otherwise use value_state unknown with null "
+    "timestamps. A temporal_claim cites its own non-empty span ids. "
+    "Return only the JSON object required by the response schema."
 )
 
 

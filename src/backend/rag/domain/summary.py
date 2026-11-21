@@ -22,6 +22,7 @@ from uuid import UUID
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
 
 from backend.rag.domain.catalog import SummaryKeyPoint, SupportingSpan
+from backend.rag.domain.synthesis import ProviderUsage, UsageStatus
 
 SUMMARY_SCHEMA_VERSION: Final = "article_summary_draft.v1"
 SUMMARY_POLICY_ID: Final = "article-summary-policy.v1"
@@ -42,6 +43,9 @@ class SummaryFailureCode(StrEnum):
     INVALID_EVIDENCE = "invalid_evidence"
     CONTENT_TOO_LONG = "content_too_long"
     REVISION_MISSING = "revision_missing"
+    # The provider reported a model that is neither the configured one nor an
+    # explicitly configured alias: nothing is published under a wrong name.
+    MODEL_MISMATCH = "model_mismatch"
 
     @property
     def retryable(self) -> bool:
@@ -148,14 +152,61 @@ class SummarySource:
     published_at: datetime | None
 
 
+class ModelMatch(StrEnum):
+    """How the provider-reported model relates to the requested model.
+
+    The reported string is what the provider said; it is not a verified
+    weights digest. ``model_version`` stays the operator-declared deployment
+    revision from configuration.
+    """
+
+    EXACT = "exact"
+    ALIAS = "alias"
+    NOT_REPORTED = "not_reported"
+
+
+def match_reported_model(
+    requested: str, accepted: frozenset[str], reported: str | None
+) -> ModelMatch:
+    """``exact``/``alias``/``not_reported``; anything else is a mismatch."""
+    if reported is None:
+        return ModelMatch.NOT_REPORTED
+    if reported == requested:
+        return ModelMatch.EXACT
+    if reported in accepted:
+        return ModelMatch.ALIAS
+    raise SummaryProviderError(SummaryFailureCode.MODEL_MISMATCH)
+
+
+def checked_usage(
+    usage: ProviderUsage | None, status: UsageStatus
+) -> tuple[ProviderUsage | None, UsageStatus]:
+    """Numbers only with ``reported`` and strict non-negative integers."""
+    if status is not UsageStatus.REPORTED:
+        return None, status
+    if usage is None or not all(
+        type(value) is int and value >= 0
+        for value in (usage.input_tokens, usage.output_tokens)
+    ):
+        return None, UsageStatus.INVALID
+    return usage, status
+
+
 @dataclass(frozen=True, slots=True)
 class SummaryResult:
-    """Validated summary ready for a fenced publication."""
+    """Validated summary ready for a fenced publication.
+
+    ``usage`` is set only when ``usage_status`` is ``reported``; a missing or
+    invalid provider usage keeps the summary and stores no numbers.
+    """
 
     text: str
     key_points: tuple[SummaryKeyPoint, ...]
     input_chars: int
-    usage: dict[str, int] | None
+    usage: ProviderUsage | None
+    usage_status: UsageStatus
+    reported_model: str | None
+    model_match: ModelMatch
 
 
 def key_points_json(points: tuple[SummaryKeyPoint, ...]) -> list[dict[str, object]]:

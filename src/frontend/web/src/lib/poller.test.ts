@@ -1,53 +1,7 @@
 import { describe, expect, test } from "bun:test"
 
-import { backoff, type Clock, type PollOutcome, startPoller, type Visibility } from "./poller"
-
-// Deterministic clock: timers run only when the test advances time.
-const fakeClock = () => {
-  let now = 0
-  let id = 0
-  const timers = new Map<number, { at: number; callback: () => void }>()
-  const clock: Clock = {
-    now: () => now,
-    setTimeout: (callback, ms) => {
-      id += 1
-      timers.set(id, { at: now + ms, callback })
-      return id
-    },
-    clearTimeout: (handle) => {
-      timers.delete(handle as number)
-    },
-  }
-  const advance = async (ms: number) => {
-    now += ms
-    for (const [key, timer] of [...timers]) {
-      if (timer.at <= now) {
-        timers.delete(key)
-        timer.callback()
-      }
-    }
-    await Promise.resolve()
-    await Promise.resolve()
-  }
-  return { clock, advance, pending: () => [...timers.values()].map((t) => t.at - now) }
-}
-
-const fakeVisibility = () => {
-  let hidden = false
-  const listeners = new Set<() => void>()
-  const visibility: Visibility = {
-    hidden: () => hidden,
-    subscribe: (listener) => {
-      listeners.add(listener)
-      return () => listeners.delete(listener)
-    },
-  }
-  const set = (value: boolean) => {
-    hidden = value
-    for (const listener of listeners) listener()
-  }
-  return { visibility, set, listeners }
-}
+import { fakeClock, fakeNetwork, fakeVisibility } from "../test/fake-time"
+import { backoff, type PollOutcome, startPoller } from "./poller"
 
 const flush = async () => {
   for (let i = 0; i < 4; i += 1) await Promise.resolve()
@@ -178,5 +132,139 @@ describe("poller", () => {
     }
     expect(ticks).toBe(3)
     expect(exhausted).toBe(1)
+  })
+})
+
+// R2 (docs/review-repo-20261104.md): the monitoring budget is foreground,
+// online time; returning to the tab or the network always syncs first.
+describe("poller — foreground budget", () => {
+  const counting = () => {
+    const state = { ticks: 0, exhausted: 0 }
+    return {
+      state,
+      tick: async () => {
+        state.ticks += 1
+        return "continue" as PollOutcome
+      },
+      onExhausted: () => {
+        state.exhausted += 1
+      },
+    }
+  }
+
+  test("returning after 12 hidden minutes syncs once instead of giving up", async () => {
+    const time = fakeClock()
+    const tab = fakeVisibility()
+    const { state, tick, onExhausted } = counting()
+    const stop = startPoller({
+      clock: time.clock,
+      visibility: tab.visibility,
+      network: fakeNetwork().network,
+      delays: () => 1000,
+      maxDurationMs: 660_000,
+      tick,
+      onExhausted,
+    })
+    await flush()
+    tab.set(true)
+    await time.advance(1000) // due while hidden: deferred
+    time.jump(719_000)
+    tab.set(false)
+    await flush()
+    expect(state.ticks).toBe(2)
+    expect(state.exhausted).toBe(0)
+    expect(tab.listeners.size).toBe(1)
+    stop()
+  })
+
+  test("only foreground time counts toward the budget", async () => {
+    const time = fakeClock()
+    const tab = fakeVisibility()
+    const { state, tick, onExhausted } = counting()
+    startPoller({
+      clock: time.clock,
+      visibility: tab.visibility,
+      network: fakeNetwork().network,
+      delays: () => 1000,
+      maxDurationMs: 5_000,
+      tick,
+      onExhausted,
+    })
+    await flush()
+    await time.advance(1000)
+    tab.set(true)
+    time.jump(60_000)
+    tab.set(false)
+    await flush()
+    // 1 s visible so far: hidden minute ignored, polling continues.
+    expect(state.exhausted).toBe(0)
+    for (let i = 0; i < 6; i += 1) {
+      await time.advance(1000)
+      await flush()
+    }
+    expect(state.exhausted).toBe(1)
+    const after = state.ticks
+    await time.advance(5000)
+    expect(state.ticks).toBe(after)
+  })
+
+  test("offline pauses without spending the budget; reconnect syncs immediately", async () => {
+    const time = fakeClock()
+    const net = fakeNetwork()
+    const { state, tick, onExhausted } = counting()
+    const stop = startPoller({
+      clock: time.clock,
+      visibility: fakeVisibility().visibility,
+      network: net.network,
+      delays: () => 1000,
+      maxDurationMs: 5_000,
+      tick,
+      onExhausted,
+    })
+    await flush()
+    net.set(false)
+    await time.advance(1000)
+    time.jump(600_000)
+    expect(state.ticks).toBe(1)
+    net.set(true)
+    await flush()
+    expect(state.ticks).toBe(2)
+    expect(state.exhausted).toBe(0)
+    stop()
+    expect(net.listeners.size).toBe(0)
+  })
+
+  test("coming back while a request is in flight never starts a second one", async () => {
+    const time = fakeClock()
+    const tab = fakeVisibility()
+    let inFlight = 0
+    let peak = 0
+    let release: (outcome: PollOutcome) => void = () => undefined
+    const stop = startPoller({
+      clock: time.clock,
+      visibility: tab.visibility,
+      network: fakeNetwork().network,
+      delays: () => 1000,
+      tick: () => {
+        inFlight += 1
+        peak = Math.max(peak, inFlight)
+        return new Promise<PollOutcome>((resolve) => {
+          release = (outcome) => {
+            inFlight -= 1
+            resolve(outcome)
+          }
+        })
+      },
+    })
+    await flush()
+    tab.set(true)
+    tab.set(false)
+    tab.set(true)
+    tab.set(false)
+    await flush()
+    expect(peak).toBe(1)
+    release("continue")
+    await flush()
+    stop()
   })
 })

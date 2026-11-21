@@ -6,6 +6,7 @@ summaries use the deterministic fixture/scripted summarizers (no provider).
 """
 
 import json
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from uuid import UUID, uuid4
@@ -34,7 +35,11 @@ from backend.rag.domain.catalog import (
     catalog_filters,
 )
 from backend.rag.domain.work_jobs import JobKind
-from backend.rag.infra.llm.summarizers import FixtureSummarizer
+from backend.rag.infra.llm.openai_synthesis import TransportResponse
+from backend.rag.infra.llm.summarizers import (
+    FixtureSummarizer,
+    OpenAICompatibleSummarizer,
+)
 from backend.rag.infra.postgres.article_catalog import (
     PostgresArticleCatalog,
     PostgresArticleLabels,
@@ -444,3 +449,160 @@ def test_scripted_quotes_map_to_offsets_of_the_stored_revision(
         TEXT.index(quote),
         TEXT.index(quote) + len(quote),
     )
+
+
+# --- summary usage and provenance (rag_0005, R3/R4) ---------------------------
+
+
+class _OneBody:
+    """Transport returning one fixed OpenAI-style body (no network)."""
+
+    def __init__(self, body: dict[str, object]) -> None:
+        self.body: bytes = json.dumps(body).encode()
+
+    def post_json(
+        self,
+        url: str,
+        headers: Mapping[str, str],
+        payload: Mapping[str, object],
+        timeout_seconds: float,
+    ) -> TransportResponse:
+        del url, headers, payload, timeout_seconds
+        return TransportResponse(200, self.body)
+
+
+def _provider(
+    *, model: str | None, usage: object, version: str = "m@1"
+) -> OpenAICompatibleSummarizer:
+    quote = TEXT.split(". ", maxsplit=1)[0]
+    draft = {
+        "summary": quote,
+        "key_points": [{"text": quote, "evidence": [{"quote": quote}]}],
+    }
+    body: dict[str, object] = {
+        "choices": [
+            {"message": {"content": json.dumps(draft)}, "finish_reason": "stop"}
+        ],
+        "usage": usage,
+    }
+    if model is not None:
+        body["model"] = model
+    return OpenAICompatibleSummarizer(
+        _OneBody(body), "https://models.invalid/v1", "m", version
+    )
+
+
+def _summary_rows(url: str) -> list[tuple[object, ...]]:
+    with psycopg.connect(url) as connection:
+        return connection.execute(
+            """SELECT model_id, model_version, usage, usage_status, reported_model,
+                model_match FROM rag_article_summaries ORDER BY created_at"""
+        ).fetchall()
+
+
+def test_reported_usage_and_model_are_persisted(retrieval_url: str) -> None:
+    persist(retrieval_url, doc(TEXT))
+    usage = {"prompt_tokens": 7, "completion_tokens": 3}
+    report = _runner(retrieval_url, _provider(model="m", usage=usage)).run(1, "w")
+    assert [o.status for o in report.outcomes] == ["published"]
+    assert _summary_rows(retrieval_url) == [
+        ("m", "m@1", {"input_tokens": 7, "output_tokens": 3}, "reported", "m", "exact")
+    ]
+
+
+def test_invalid_usage_is_stored_as_invalid_without_numbers(retrieval_url: str) -> None:
+    persist(retrieval_url, doc(TEXT))
+    usage = {"prompt_tokens": -100, "completion_tokens": True}
+    report = _runner(retrieval_url, _provider(model=None, usage=usage)).run(1, "w")
+    assert [o.status for o in report.outcomes] == ["published"]
+    assert _summary_rows(retrieval_url) == [
+        ("m", "m@1", None, "invalid", None, "not_reported")
+    ]
+
+
+def test_model_mismatch_publishes_nothing_and_fails_the_job(retrieval_url: str) -> None:
+    article = doc(TEXT)
+    persist(retrieval_url, article)
+    _ = _runner(retrieval_url, _provider(model="other", usage=None)).run(1, "w")
+    assert _summary_rows(retrieval_url) == []
+    view = queries(retrieval_url).summary(article.article_id)
+    assert view.status is SummaryStatus.FAILED
+    assert view.failure_code == "model_mismatch"
+
+
+@pytest.mark.parametrize(
+    ("usage", "status", "reported", "match"),
+    [
+        ('{"input_tokens": -1, "output_tokens": 3}', "reported", "m", "exact"),
+        ('{"input_tokens": 1.5, "output_tokens": 3}', "reported", "m", "exact"),
+        ('{"input_tokens": true, "output_tokens": 3}', "reported", "m", "exact"),
+        ('{"input_tokens": 1}', "reported", "m", "exact"),
+        (None, "reported", "m", "exact"),
+        ('{"input_tokens": 1, "output_tokens": 3}', "invalid", "m", "exact"),
+        (None, "bogus", "m", "exact"),
+        (None, "missing", None, "exact"),
+        (None, "missing", "m", "not_reported"),
+        (None, None, "m", "exact"),
+    ],
+)
+def test_database_refuses_inconsistent_usage_or_provenance(
+    retrieval_url: str,
+    usage: str | None,
+    status: str | None,
+    reported: str | None,
+    match: str | None,
+) -> None:
+    article = doc(TEXT)
+    persist(retrieval_url, article)
+    with (
+        psycopg.connect(retrieval_url) as connection,
+        pytest.raises(psycopg.errors.CheckViolation),
+    ):
+        _ = connection.execute(
+            LEGACY_SUMMARY_SQL.replace(
+                "usage)", "usage, usage_status, reported_model, model_match)"
+            ).replace("%s::jsonb\nFROM", "%s::jsonb, %s, %s, %s\nFROM"),
+            (article.article_id, article.content_hash, usage, status, reported, match),
+        )
+
+
+LEGACY_SUMMARY_SQL = """INSERT INTO rag_article_summaries (summary_id, article_id,
+    content_hash, job_id, claim_generation, summary_policy_id, model_id,
+    model_version, prompt_version, schema_version, summary_text, key_points,
+    input_chars, usage)
+SELECT gen_random_uuid(), %s, %s, job_id, 1, 'article-summary-policy.v1', 'old',
+    'old@1', 'old-prompt', 'article_summary_draft.v1', 'Tóm tắt cũ.', '[]'::jsonb,
+    10, %s::jsonb
+FROM rag_work_jobs LIMIT 1"""
+
+
+def test_summary_published_before_rag_0005_stays_readable(retrieval_url: str) -> None:
+    """Old rows keep NULL provenance ("not recorded"); nothing is backfilled."""
+    article = doc(TEXT)
+    persist(retrieval_url, article)
+    with psycopg.connect(retrieval_url) as connection:
+        _ = connection.execute(
+            LEGACY_SUMMARY_SQL,
+            (article.article_id, article.content_hash, '{"input_tokens": -100}'),
+        )
+        _ = connection.execute("UPDATE rag_work_jobs SET status = 'DONE'")
+    view = queries(retrieval_url).summary(article.article_id)
+    assert view.status is SummaryStatus.READY
+    assert view.generator is not None
+    assert (view.generator.model_id, view.generator.model_version) == ("old", "old@1")
+    assert _summary_rows(retrieval_url) == [
+        ("old", "old@1", {"input_tokens": -100}, None, None, None)
+    ]
+
+
+def test_new_model_version_is_a_new_summary_identity(retrieval_url: str) -> None:
+    article = doc(TEXT)
+    persist(retrieval_url, article)
+    usage = {"prompt_tokens": 1, "completion_tokens": 1}
+    _ = _runner(retrieval_url, _provider(model="m", usage=usage)).run(1, "w")
+    _ = requeue_summary(rag_engine(retrieval_url), article.article_id)
+    _ = _runner(retrieval_url, _provider(model="m", usage=usage, version="m@2")).run(
+        1, "w"
+    )
+    versions = [row[1] for row in _summary_rows(retrieval_url)]
+    assert versions == ["m@1", "m@2"]

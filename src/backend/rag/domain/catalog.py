@@ -315,6 +315,8 @@ class ArticleCard:
     summary_preview: str | None
     metadata_status: MetadataStatus
     summary_status: SummaryStatus
+    # Publisher's lead image of ``upstream_version_id`` (URL only, HTTPS).
+    lead_image_url: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

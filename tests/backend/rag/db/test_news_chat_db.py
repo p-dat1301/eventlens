@@ -7,6 +7,8 @@ deterministic fixture synthesizer selected explicitly
 """
 
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+from datetime import UTC, datetime
 from threading import Barrier
 from typing import cast
 from uuid import UUID, uuid4
@@ -24,6 +26,7 @@ from backend.rag.composition import (
     news_runtime,
     runtime_from_environment,
 )
+from backend.rag.domain.catalog import CatalogSort, catalog_filters
 from backend.rag.infra.postgres.article_catalog import PostgresArticleCatalog
 from backend.rag.infra.postgres.engine import rag_engine
 from backend.rag.infra.postgres.store import PostgresRagStore
@@ -162,6 +165,69 @@ async def test_no_evidence_completes_as_abstained(chat_url: str) -> None:
         run = await _run(client, owner, run_id)
     assert (run["status"], run["outcome"]) == ("completed", "abstained")
     assert run["error"] is None
+
+
+async def test_greeting_is_returned_and_persisted_as_a_chat_message(
+    chat_url: str,
+) -> None:
+    async with _client(chat_url) as client:
+        owner = await _session(client)
+        conversation = await _conversation(client, owner, ALL)
+        run_id = _id(await _submit(client, owner, conversation, "xin chào em"))
+        assert _drain(chat_url) == ["completed"]
+        run = await _run(client, owner, run_id)
+        history = await client.get(
+            f"/api/v1/conversations/{conversation}/messages", headers=owner
+        )
+    assert (run["status"], run["outcome"]) == ("completed", "answered")
+    answer = cast("Json", run["answer"])
+    assert answer["mode"] == "conversation"
+    assert run["citations"] == []
+    assert run["effective_scope"] is None
+    assert run["usage"] == {"model_calls": 0, "embedding_calls": 0}
+    messages = cast("list[Json]", cast("Json", history.json())["items"])
+    assert [m["role"] for m in messages] == ["user", "assistant"]
+    assert messages[-1]["content"] == answer["answer"]
+
+
+async def test_latest_news_uses_publication_order_and_today_skips_old_news(
+    chat_url: str,
+) -> None:
+    now = datetime(2090, 1, 2, 0, 0, tzinfo=UTC)
+    worker = replace(_executor(chat_url), clock=lambda: now)
+    catalog = PostgresArticleCatalog(rag_engine(chat_url))
+    newest, _ = catalog.list_page(
+        catalog_filters(published_before=now), CatalogSort.LATEST, None, 5
+    )
+    assert newest
+    async with _client(chat_url) as client:
+        owner = await _session(client)
+        conversation = await _conversation(client, owner, ALL)
+        for question, expected in (
+            ("Cho tôi xem tin mới nhất", newest),
+            ("hôm nay có vụ gì", ()),
+        ):
+            run_id = _id(await _submit(client, owner, conversation, question))
+            assert _drain(chat_url, worker) == ["completed"]
+            result = await _run(client, owner, run_id)
+            answer = cast("Json", result["answer"])
+            assert answer["mode"] == "news_feed"
+            assert result["usage"] == {"model_calls": 0, "embedding_calls": 0}
+            assert [x["claim_id"] for x in cast("list[Json]", answer["claims"])] == [
+                str(row.card.article_id) for row in expected
+            ]
+            if not expected:
+                assert "chưa có bài đăng hôm nay (02/01/2090)" in str(answer["answer"])
+
+        question = "hôm nay putin có tập thể dục không"
+        run_id = _id(await _submit(client, owner, conversation, question))
+        assert _drain(chat_url, worker) == ["completed"]
+        result = await _run(client, owner, run_id)
+        assert result["outcome"] == "abstained"
+        assert result["citations"] == []
+        assert "chưa có bài đăng phù hợp" in str(
+            cast("Json", result["answer"])["answer"]
+        )
 
 
 async def test_conversations_runs_and_citations_are_owner_only(chat_url: str) -> None:

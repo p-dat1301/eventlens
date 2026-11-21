@@ -1,4 +1,4 @@
-"""Data-team handoff batch contract ``eventlens-rag-handoff-v1``.
+"""Data-team handoff batch contracts ``eventlens-rag-handoff-v1`` and ``-v2``.
 
 A batch is ``articles.jsonl`` (one article version per line) plus
 ``manifest.json``. The handoff is not an ``ArticleBundle``: it carries no raw
@@ -10,15 +10,20 @@ upstream ``content_hash``, parser/normalizer versions) is kept as
 The upstream ``content_hash`` is opaque: its input/normalization is defined by
 the parser team and differs from RAG ``nfc.v1``. RAG recomputes its own hash and
 records both, so a mismatch between the two is expected and never an error.
+
+``v2`` adds one field per record, ``lead_image_url`` (HTTPS or ``null``; the
+batch carries the URL only, never the image), plus manifest image counts and
+the export IDs whose articles the sampler excluded. A v1 record must not carry
+the field; a v2 record must carry it (``null`` when the source has none).
 """
 
 from dataclasses import dataclass
 from datetime import datetime
-from typing import Literal
+from typing import Annotated, Literal
 from unicodedata import normalize
 from uuid import UUID
 
-from pydantic import Field, HttpUrl
+from pydantic import Field, HttpUrl, TypeAdapter
 
 from backend.rag.domain.article_document import (
     NORMALIZATION_VERSION,
@@ -37,6 +42,7 @@ from backend.shared.contracts.base import (
 )
 
 HANDOFF_SCHEMA_VERSION = "eventlens-rag-handoff-v1"
+HANDOFF_SCHEMA_VERSION_V2 = "eventlens-rag-handoff-v2"
 
 
 class HandoffArticle(ContractModel):
@@ -63,6 +69,12 @@ class HandoffArticle(ContractModel):
     is_current: bool
 
 
+class HandoffArticleV2(HandoffArticle):
+    """v2 record: v1 plus the publisher's lead image URL (never the image)."""
+
+    lead_image_url: HttpUrl | None
+
+
 class HandoffSelection(ContractModel):
     """How the exporter sampled the batch."""
 
@@ -72,10 +84,16 @@ class HandoffSelection(ContractModel):
     seed: NonEmptyText
 
 
-class HandoffManifest(ContractModel):
-    """Batch manifest; every count is re-derived and compared by the validator."""
+class HandoffSelectionV2(HandoffSelection):
+    """v2 sampling: articles of earlier exports were excluded by ID."""
 
-    schema_version: Literal["eventlens-rag-handoff-v1"]
+    exclude_export_ids: tuple[NonEmptyText, ...]
+    excluded_article_count: NonNegativeInt
+
+
+class _ManifestBody(ContractModel):
+    """Fields shared by every manifest version."""
+
     export_id: NonEmptyText
     exported_at: UtcDatetime
     articles_object: NonEmptyText
@@ -91,8 +109,47 @@ class HandoffManifest(ContractModel):
     published_at_max: UtcDatetime | None
     fetched_at_min: UtcDatetime
     fetched_at_max: UtcDatetime
-    selection: HandoffSelection
     extra_counts: dict[str, NonNegativeInt] = Field(default_factory=dict)
+
+
+class HandoffManifest(_ManifestBody):
+    """v1 manifest; every count is re-derived and compared by the validator."""
+
+    schema_version: Literal["eventlens-rag-handoff-v1"]
+    selection: HandoffSelection
+
+
+class HandoffManifestV2(_ManifestBody):
+    """v2 manifest: v1 counts plus lead image counts and export exclusions."""
+
+    schema_version: Literal["eventlens-rag-handoff-v2"]
+    selection: HandoffSelectionV2
+    lead_image_url_count: NonNegativeInt
+    missing_lead_image_url_count: NonNegativeInt
+
+
+type AnyHandoffManifest = HandoffManifest | HandoffManifestV2
+ANY_HANDOFF_MANIFEST: TypeAdapter[HandoffManifest | HandoffManifestV2] = TypeAdapter(
+    Annotated[
+        HandoffManifest | HandoffManifestV2, Field(discriminator="schema_version")
+    ]
+)
+
+
+def record_model(manifest: AnyHandoffManifest | None) -> type[HandoffArticle]:
+    """Record contract of the manifest's schema version (v1 when unknown)."""
+    return (
+        HandoffArticleV2
+        if isinstance(manifest, HandoffManifestV2)
+        else (HandoffArticle)
+    )
+
+
+def lead_image_of(record: HandoffArticle) -> str | None:
+    """Declared lead image URL; v1 records never declare one."""
+    if isinstance(record, HandoffArticleV2) and record.lead_image_url is not None:
+        return str(record.lead_image_url)
+    return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,6 +172,8 @@ class SourceProvenance:
     updated_at_source: datetime | None
     language: str
     word_count: int
+    # Lead image of this upstream version; ``None`` = not declared (v1) or none.
+    lead_image_url: str | None = None
 
 
 def document_from_handoff(
@@ -167,4 +226,5 @@ def provenance_of(
         updated_at_source=record.updated_at_source,
         language=record.language,
         word_count=record.word_count,
+        lead_image_url=lead_image_of(record),
     )

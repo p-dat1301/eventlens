@@ -68,6 +68,9 @@ class ArticleCardV1(ContractModel):
     locations: tuple[LocationLabel, ...]
     summary_preview: str | None
     processing_status: ProcessingStatus
+    # Publisher's lead image of ``upstream_version_id`` (HTTPS URL, never
+    # proxied or stored); ``None`` when the revision has no declared image.
+    lead_image_url: str | None = None
 
 
 class ArticleListV1(ContractModel):
@@ -86,7 +89,7 @@ class LabelProvenanceV1(ContractModel):
 
     kind: Literal["topic", "location"]
     id: str
-    provenance: Literal["enrichment", "manual"]
+    provenance: Literal["enrichment", "manual", "classifier"]
     match_method: str
     model_version: str | None
     confidence: float | None

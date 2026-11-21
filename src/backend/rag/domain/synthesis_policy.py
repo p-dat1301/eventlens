@@ -1,6 +1,6 @@
 """Versioned synthesis/budget policy model (D7/D32, frozen interface).
 
-The bundled ``synthesis-policy.v1.json`` is the single numeric source for the
+The bundled ``synthesis-policy.v2.json`` is the single numeric source for the
 runtime and the tests. Literal fields freeze semantics: changing behavior
 requires a new policy version, never a reinterpretation of the same field.
 """
@@ -129,6 +129,26 @@ class FixturePricing(ContractModel):
     note: NonEmptyText
 
 
+class LivePricing(ContractModel):
+    """Approved provider list prices in integer nano-USD per token.
+
+    Rates are copied from a dated public price list (``source_url`` +
+    ``as_of``); they are admission/accounting limits, not an invoice. The
+    embedding rate prices indexing and query embeddings outside the ledger.
+    """
+
+    basis: Literal["approved_live"]
+    unit: Literal["nano_usd"]
+    input_per_token: Annotated[int, Field(ge=0)]
+    output_per_token: Annotated[int, Field(ge=0)]
+    per_call_fee: Annotated[int, Field(ge=0)]
+    request_cost_cap: PositiveInt
+    embedding_per_token: Annotated[int, Field(ge=0)]
+    source_url: NonEmptyText
+    as_of: NonEmptyText
+    note: NonEmptyText
+
+
 class UncertaintyTemplate(ContractModel):
     """Server-owned explanation text for one reason code."""
 
@@ -138,11 +158,11 @@ class UncertaintyTemplate(ContractModel):
 
 
 class SynthesisPolicy(ContractModel):
-    """Frozen synthesis/budget policy (fixture label)."""
+    """Frozen synthesis/budget policy (fixture or approved live label)."""
 
     schema_version: Literal["synthesis_policy.v1"]
     policy_id: NonEmptyText
-    label: Literal["fixture"]
+    label: Literal["fixture", "live"]
     rationale: NonEmptyText
     prompt_version: NonEmptyText
     draft_schema_version: Literal["synthesis_draft.v1"]
@@ -152,12 +172,16 @@ class SynthesisPolicy(ContractModel):
     ledger: LedgerPolicy
     deadlines: DeadlinePolicy
     concurrency: ConcurrencyPolicy
-    pricing: FixturePricing
+    pricing: Annotated[FixturePricing | LivePricing, Field(discriminator="basis")]
     uncertainty_templates: tuple[UncertaintyTemplate, ...]
 
     @model_validator(mode="after")
     def enforce_consistency(self) -> Self:
         """Reject self-contradictory numbers or missing templates."""
+        if (self.label == "live") != (self.pricing.basis == "approved_live"):
+            raise _error(
+                "label_pricing", "live policies need approved live pricing and only"
+            )
         if (
             self.budget.output_reservation_per_call
             > self.budget.max_output_tokens_per_request

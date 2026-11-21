@@ -174,6 +174,39 @@ describe("news feed", () => {
     expect(document.querySelector(".story-lead")).toBeNull()
   })
 
+  test("lead images are lazy, sized, https-only and fall back on CDN errors", async () => {
+    const ARTICLE_C = "33333333-3333-4333-8333-3333333333cc"
+    mountApp("/news", {
+      ...taxonomy,
+      "GET /api/v1/article-facets": () => json(facets(3)),
+      "GET /api/v1/articles": () =>
+        json(
+          articleList([
+            card(ARTICLE_A, { lead_image_url: "https://cdn.bao-mau.example/a.jpg" }),
+            card(ARTICLE_B, { lead_image_url: "http://cdn.bao-mau.example/b.jpg" }),
+            card(ARTICLE_C),
+          ]),
+        ),
+    })
+    await settle()
+    const images = [...document.querySelectorAll<HTMLImageElement>(".lead-image img")]
+    expect(images.map((image) => image.getAttribute("src"))).toEqual([
+      "https://cdn.bao-mau.example/a.jpg",
+    ])
+    const [image] = images
+    expect(image?.getAttribute("loading")).toBe("lazy")
+    expect(image?.getAttribute("referrerpolicy")).toBe("no-referrer")
+    expect(image?.getAttribute("width")).toBe("160")
+    expect(image?.getAttribute("height")).toBe("120")
+    expect(document.querySelectorAll(".story.has-image")).toHaveLength(1)
+
+    image?.dispatchEvent(new Event("error"))
+    await settle()
+    expect(document.querySelector(".lead-image img")).toBeNull()
+    expect(document.querySelector(".lead-image")?.getAttribute("data-state")).toBe("failed")
+    expect(text()).toContain("Không tải được ảnh")
+  })
+
   test("stories are grouped by Vietnam day in server order; load more joins the same day", async () => {
     const ARTICLE_C = "33333333-3333-4333-8333-3333333333cc"
     mountApp("/news", {

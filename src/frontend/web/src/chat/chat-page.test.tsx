@@ -4,6 +4,7 @@ import {
   accepted,
   apiError,
   CONVERSATION,
+  citation,
   conversation,
   hold,
   json,
@@ -33,7 +34,13 @@ const taxonomy = {
 }
 const base = { ...taxonomy, "GET /api/v1/conversations": list }
 const path = `/chat/${CONVERSATION}`
-const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+// Real-time waits run inside act so timer-driven updates are flushed (no act warnings).
+const wait = async (ms: number) => {
+  const { act } = await import("react")
+  await act(async () => {
+    await new Promise((resolve) => setTimeout(resolve, ms))
+  })
+}
 
 const type = async (value: string) => {
   const box = document.querySelector<HTMLTextAreaElement>(".composer textarea")
@@ -124,6 +131,56 @@ describe("conversation thread", () => {
     expect(text()).not.toContain("Đã hủy theo yêu cầu")
   })
 
+  test("a greeting renders as a reply without retrieval metadata", async () => {
+    const reply = "Xin chào! Bạn muốn tìm hiểu tin tức hay sự kiện nào?"
+    mountApp(path, {
+      ...base,
+      [`GET /api/v1/conversations/${CONVERSATION}/messages`]: () =>
+        json(messages([userMessage(RUN_1, 1, "Xin chào!")])),
+      [`GET /api/v1/runs/${RUN_1}`]: () =>
+        json(
+          run("completed", {
+            question: "Xin chào!",
+            answer: {
+              ...run("completed").answer,
+              answer: reply,
+              claims: [],
+              mode: "conversation",
+              retrieval_mode: "none",
+            },
+            citations: [],
+          }),
+        ),
+    })
+    await settle()
+    expect(text()).toContain(reply)
+    expect(text()).not.toContain("Nguồn truy xuất lúc")
+    expect(text()).not.toContain("Không đủ nguồn để trả lời")
+  })
+
+  test("latest news displays the publication label and links to the article", async () => {
+    mountApp(path, {
+      ...base,
+      [`GET /api/v1/conversations/${CONVERSATION}/messages`]: () =>
+        json(messages([userMessage(RUN_1, 1, "Cho tôi xem tin mới nhất")])),
+      [`GET /api/v1/runs/${RUN_1}`]: () =>
+        json(
+          run("completed", {
+            answer: {
+              ...run("completed").answer,
+              answer: "Những bài mới nhất trong kho EventLens.",
+              mode: "news_feed",
+              claims: [{ claim_id: OTHER, text: "Bản tin mẫu", temporal_claim: null }],
+            },
+            citations: [],
+          }),
+        ),
+    })
+    await settle()
+    expect(text()).toContain("Những bài mới nhất trong kho EventLens.")
+    expect(document.querySelector(`a[href="/articles/${OTHER}"]`)?.textContent).toBe("Bản tin mẫu")
+  })
+
   test("answered, abstained and failed runs render differently", async () => {
     const R3 = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
     mountApp(path, {
@@ -154,6 +211,28 @@ describe("conversation thread", () => {
     expect(text()).toContain("EventLens trả lời")
     expect(text()).toContain("Không đủ nguồn để trả lời")
     expect(text()).toContain("AI chưa khả dụng")
+  })
+
+  test("a cited source shows the lead image of the cited article, and none without one", async () => {
+    const R2 = RUN_2
+    mountApp(path, {
+      ...base,
+      [`GET /api/v1/conversations/${CONVERSATION}/messages`]: () =>
+        json(messages([userMessage(RUN_1, 1, "Một"), userMessage(R2, 3, "Hai")])),
+      [`GET /api/v1/runs/${RUN_1}`]: () =>
+        json(
+          run("completed", {
+            citations: [{ ...citation(), lead_image_url: "https://cdn.bao-mau.example/a.jpg" }],
+          }),
+        ),
+      [`GET /api/v1/runs/${R2}`]: () => json(run("completed", { run_id: R2, sequence: 3 })),
+    })
+    await settle()
+    const images = [...document.querySelectorAll<HTMLImageElement>(".source-item .lead-image img")]
+    expect(images.map((image) => image.getAttribute("src"))).toEqual([
+      "https://cdn.bao-mau.example/a.jpg",
+    ])
+    expect(images[0]?.getAttribute("loading")).toBe("lazy")
   })
 
   test("the scope shown is the conversation's stored scope, not the feed's filters", async () => {
@@ -250,7 +329,7 @@ describe("conversation thread", () => {
     await settle()
     await click(byText("button", "Xóa"))
     expect(calls.some((call) => call.method === "DELETE")).toBe(false)
-    await click(byText("button", "Xóa hẳn"))
+    await click(byText("button", "Xóa hội thoại"))
     expect(calls.filter((call) => call.method === "DELETE")).toHaveLength(1)
     expect(window.location.pathname).toBe("/chat")
     expect(document.querySelector(".conversation-link")).toBeNull()
