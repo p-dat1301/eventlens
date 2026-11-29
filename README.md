@@ -105,6 +105,8 @@ and the benchmark rules: `docs/search-evaluation.md`. Index lifecycle: `docs/sea
 
 For the news web and chatbot, follow the [deployment and operations guide](docs/deployment.md).
 It covers the persistent demo stack, batch import with images, and live OpenAI.
+For a ready-made demo without re-embedding, run `sh scripts/news/demo.sh up` then
+`sh scripts/news/demo.sh restore` (pre-embedded seed in `fixtures/rag/demo-seed/`, section 1b of that guide).
 
 ```bash
 make up

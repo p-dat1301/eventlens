@@ -16,6 +16,39 @@ sh scripts/news/demo.sh status
 
 Lần đầu, script tạo `.private/news-demo.env` với thông tin kết nối và khóa dịch vụ nội bộ, build image rồi chạy migration. Web ở `http://127.0.0.1:18080/news`, CRUD API ở cổng `18000`, RAG API ở cổng `18001`, PostgreSQL ở cổng `55442`. Mode mặc định `none` cho phép duyệt catalog, ảnh và tin mới. Có thể chọn `fixture` để thử phản hồi mô phỏng.
 
+## 1b. Demo nhanh bằng seed đã embed sẵn
+
+Đây là cách nhanh nhất để có một demo đầy đủ. Không cần batch, không cần import, không gọi OpenAI để embed. Seed nằm ở `fixtures/rag/demo-seed/eventlens_news_eval.dump` (khoảng 23 MB, kèm file `.sha256`). Đó là một bản `pg_dump` của DB demo, ở schema `rag_0007_topic_classifier`.
+
+| Có trong seed | Số lượng |
+| --- | --- |
+| Bài báo tiếng Việt (export `search-test-200-v1` và `search-test-200-v2`) | 400 |
+| Ảnh đại diện | 200 |
+| Chunk đang active, vector `text-embedding-3-small` 1.536 chiều | 1.896 (tổng 2.863) |
+| Tóm tắt bài | 200 |
+| Danh mục chủ đề, danh bạ địa danh và alias | 19 / 64 / 149 |
+| Outbox search và job | đầy đủ |
+
+Seed **không** chứa hội thoại, tin nhắn, query run, citation, session và source reference. Đó là lịch sử dùng thật và có token hash, nên không đưa vào repo.
+
+```sh
+git clone https://github.com/p-dat1301/eventlens.git
+cd eventlens
+uv sync --locked --group dev
+sh scripts/news/demo.sh up        # build image, tạo bảng (migrate), chạy stack
+sh scripts/news/demo.sh restore   # kiểm tra sha256, nạp seed, migrate, khởi động lại dịch vụ
+```
+
+Mở `http://127.0.0.1:18080/news`. Feed, trang chi tiết, ảnh, chủ đề và tóm tắt có ngay.
+
+Muốn chat thật thì làm thêm phần [3. Bật OpenAI live](#3-bật-openai-live): tạo `.private/openai.env`, chạy `mode live`, và **bỏ qua `reindex`**. Seed đã có vector live. Nếu vẫn chạy `reindex` ở mode live, lệnh chỉ dùng lại vector cũ: báo `reused: 400`, `embedding_requests: 0`. Lúc chat vẫn phải embed câu hỏi bằng OpenAI.
+
+Lưu ý:
+
+- `restore` dùng `pg_restore --clean`, nên **thay toàn bộ dữ liệu** đang có trong DB demo, kể cả lịch sử chat. Muốn giữ dữ liệu cũ thì sao lưu trước (xem mục 4).
+- Không chạy `reindex` ở mode `none` hoặc `fixture` sau khi restore. Ở hai mode đó `reindex` tạo generation mới bằng vector giả và kích hoạt nó thay cho vector live.
+- Cập nhật seed sau khi đổi dữ liệu trong DB demo: chạy `sh scripts/news/demo.sh snapshot`, rồi commit hai file trong `fixtures/rag/demo-seed/`.
+
 ## 2. Nạp batch và ảnh đại diện
 
 Giải nén batch để `articles.jsonl` và `manifest.json` nằm trong cùng một thư mục. Nếu bên gửi đặt tên khác cho manifest, đổi tên file thành `manifest.json` khi giải nén. Dùng [contract handoff v2](rag-data-handoff.md) cho batch có ảnh. Mỗi bài v2 cung cấp `lead_image_url` HTTPS hoặc `null`. Web tải ảnh trực tiếp từ URL trong batch.

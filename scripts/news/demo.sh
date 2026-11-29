@@ -16,12 +16,17 @@
 #                                      unless NEWS_DEMO_LIVE_SUMMARY=live). Then run `import`
 #                                      or `reindex` so chunks carry live vectors.
 #   scripts/news/demo.sh reindex       eventlens-rag rebuild in the tools container
+#   scripts/news/demo.sh snapshot      pg_dump the demo database (articles, chunks, vectors)
+#                                      into fixtures/rag/demo-seed/ (committed seed)
+#   scripts/news/demo.sh restore       load that seed into the demo database instead of
+#                                      import + reindex: no embedding calls (run after `up`)
 #   scripts/news/demo.sh stop|start|restart|status|logs [service]
 #   scripts/news/demo.sh rebuild       rebuild images (after code changes) and restart
 set -eu
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
 ENV_FILE="$ROOT/.private/news-demo.env"
+SEED_FILE="$ROOT/fixtures/rag/demo-seed/eventlens_news_eval.dump"
 COMPOSE_FILE="$ROOT/docker/news-demo.compose.yaml"
 LIVE_FILE="$ROOT/docker/news-live.compose.yaml"
 
@@ -117,6 +122,32 @@ import)
     dc run --rm tools eventlens-rag rebuild
     ;;
 reindex) dc run --rm tools eventlens-rag rebuild ;;
+snapshot)
+    mkdir -p "$(dirname "$SEED_FILE")"
+    # Corpus only: chat history, sessions and source handles (token hashes) stay
+    # local. Work jobs are kept because rag_article_summaries.job_id references them.
+    dc exec -T postgres pg_dump --format=custom --no-owner --no-privileges \
+        --exclude-table-data='rag_sessions' --exclude-table-data='rag_conversation*' \
+        --exclude-table-data='rag_messages' --exclude-table-data='rag_query_runs' \
+        --exclude-table-data='rag_run_citations' --exclude-table-data='rag_source_references' \
+        -U eventlens_demo -d eventlens_news_eval >"$SEED_FILE.tmp"
+    mv "$SEED_FILE.tmp" "$SEED_FILE"
+    (cd "$(dirname "$SEED_FILE")" && shasum -a 256 "$(basename "$SEED_FILE")" >"$(basename "$SEED_FILE").sha256")
+    echo "wrote $SEED_FILE"
+    ;;
+restore)
+    (cd "$(dirname "$SEED_FILE")" && shasum -a 256 -c "$(basename "$SEED_FILE").sha256")
+    dc up --detach --wait postgres
+    dc stop rag-api crud-api rag-worker
+    # --clean replaces whatever `up`/`import` left behind; migrate then lifts the
+    # seed to the current schema without touching existing generations.
+    dc exec -T postgres pg_restore --clean --if-exists --no-owner --no-privileges \
+        -U eventlens_demo -d eventlens_news_eval <"$SEED_FILE"
+    dc run --rm tools eventlens-rag migrate
+    dc up --detach rag-api crud-api rag-worker web
+    wait_http "http://127.0.0.1:$WEB_PORT/api/v1/topics"
+    urls
+    ;;
 mode) set_mode "${2:?none|fixture|live}" ;;
 start)
     dc up --detach rag-api crud-api rag-worker web
@@ -136,7 +167,7 @@ logs)
     dc logs --tail 100 "$@"
     ;;
 *)
-    echo "usage: $0 up|import|reindex|mode none|fixture|live|start|stop|restart|status|logs|rebuild" >&2
+    echo "usage: $0 up|import|reindex|snapshot|restore|mode none|fixture|live|start|stop|restart|status|logs|rebuild" >&2
     exit 2
     ;;
 esac

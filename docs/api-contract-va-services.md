@@ -743,6 +743,16 @@ rtk proxy sh scripts/news/demo.sh stop
 
 Import đọc thư mục `NEWS_DEMO_HANDOFF_DIR` trong env file (mặc định Downloads). Không dùng lệnh `down -v` nếu cần giữ dữ liệu.
 
+Seed đã embed sẵn (thay cho `import` + `reindex`, không gọi OpenAI embedding):
+
+```sh
+rtk proxy sh scripts/news/demo.sh up
+rtk proxy sh scripts/news/demo.sh restore    # nạp fixtures/rag/demo-seed/eventlens_news_eval.dump
+rtk proxy sh scripts/news/demo.sh snapshot   # tạo lại seed từ DB demo hiện tại
+```
+
+Seed gồm 400 bài (`search-test-200-v1` + `v2`), chunk với vector `text-embedding-3-small`, label, summary và job. Không gồm hội thoại, tin nhắn, query run, citation, session và source reference. `restore` dùng `--clean`, nên sẽ thay toàn bộ dữ liệu đang có trong DB demo.
+
 ### 11.4 Search/evaluation
 
 `docker/search-eval.compose.yaml` tách khỏi project root/news-demo: ES 9.2.0 single node, localhost host port ngẫu nhiên nếu không chỉ định, memory limit mặc định 1536m/heap 512m. PostgreSQL eval có profile riêng và tmpfs. Đây không phải DB demo bền vững. ES config này tắt security để thử nghiệm cục bộ, không áp dụng nguyên xi cho public deployment.
